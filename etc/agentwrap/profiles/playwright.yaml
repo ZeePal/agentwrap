@@ -1,0 +1,7 @@
+schema_version: 1
+description: Playwright browsers
+
+filesystem:
+  paths-add:
+    '~/.cache/ms-playwright': read
+    '/etc/fonts': read

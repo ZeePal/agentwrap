@@ -1,0 +1,13 @@
+schema_version: 1
+description: Pi CLI
+allow_from_env: false
+
+filesystem:
+  paths-add:
+    "~/.pi": write
+    "~/.pi/agent/install": read
+    "~/.local/bin/pi": read
+
+environment:
+  path-prepend:
+    - ~/.local/bin

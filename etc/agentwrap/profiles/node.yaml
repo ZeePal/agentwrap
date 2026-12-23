@@ -1,0 +1,12 @@
+schema_version: 1
+description: Node.js and npm toolchain
+
+filesystem:
+  paths-add:
+    "/var/cache/agentwrap/npm": { mode: cache, name: npm }
+
+environment:
+  variables-add:
+    npm_config_cache:
+      type: set
+      value: /var/cache/agentwrap/npm

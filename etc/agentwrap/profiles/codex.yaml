@@ -1,0 +1,14 @@
+schema_version: 1
+description: OpenAI Codex CLI
+allow_from_env: false
+
+filesystem:
+  paths-add:
+    "~/.codex": write
+    "~/.codex/packages/standalone": read
+    "~/.local/bin/codex": read
+    "~/.local/bin/codex-code-mode-host": read
+
+environment:
+  path-prepend:
+    - ~/.local/bin

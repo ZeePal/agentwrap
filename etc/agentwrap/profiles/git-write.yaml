@@ -1,0 +1,6 @@
+schema_version: 1
+description: Writable .git metadata
+
+filesystem:
+  paths-add:
+    ':workspace/.git': write

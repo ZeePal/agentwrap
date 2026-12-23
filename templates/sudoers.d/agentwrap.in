@@ -1,0 +1,1 @@
+%agentwrap ALL=(root) NOPASSWD: @LIBEXECDIR@/agentwrap/agentwrap-root

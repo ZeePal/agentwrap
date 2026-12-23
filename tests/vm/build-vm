@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+setup_net() {
+    if ! VBoxManage list hostonlyifs | grep -q "^Name:[[:space:]]*${VM_HOSTONLY_IF}$"; then
+        VBoxManage hostonlyif create
+    fi
+    VBoxManage hostonlyif ipconfig "$VM_HOSTONLY_IF" \
+        --ip "$VM_HOSTONLY_IP" \
+        --netmask "$VM_HOSTONLY_MASK"
+    VBoxManage dhcpserver modify --interface "$VM_HOSTONLY_IF" \
+        --server-ip "$VM_HOSTONLY_DHCP_IP" \
+        --netmask "$VM_HOSTONLY_MASK" \
+        --lower-ip "$VM_HOSTONLY_DHCP_LOWER" \
+        --upper-ip "$VM_HOSTONLY_DHCP_UPPER" \
+        --set-opt=3 "$VM_HOSTONLY_IP" \
+        --set-opt=6 "$VM_HOSTONLY_IP" \
+        --enable \
+    || VBoxManage dhcpserver add --interface "$VM_HOSTONLY_IF" \
+        --server-ip "$VM_HOSTONLY_DHCP_IP" \
+        --netmask "$VM_HOSTONLY_MASK" \
+        --lower-ip "$VM_HOSTONLY_DHCP_LOWER" \
+        --upper-ip "$VM_HOSTONLY_DHCP_UPPER" \
+        --set-opt=3 "$VM_HOSTONLY_IP" \
+        --set-opt=6 "$VM_HOSTONLY_IP" \
+        --enable
+}
+
+build_vm() {
+    setup_net
+
+    if [[ -f "${VM_FOLDER}/${VM_NAME}/${VM_NAME}.vbox" ]]; then
+        echo "VM '${VM_NAME}' already exists at '${VM_FOLDER}/${VM_NAME}/${VM_NAME}.vbox'." >&2
+        return 0
+    fi
+    if [[ -z "$VM_ISO" || ! -f "$VM_ISO" ]]; then
+        echo "ERROR: ISO not found at '${VM_ISO}' (set VM_VERSION=XX.YY.Z or VM_ISO=/path/to.iso)" >&2
+        exit 1
+    fi
+
+    mkdir -p "$VM_OUTPUT"
+    VBoxManage createvm --register \
+        --name "$VM_NAME" \
+        --basefolder "$VM_FOLDER"
+
+    # Configure minimal headless Ubuntu Server VM (host-only NIC routes via host nftables)
+    VBoxManage modifyvm "$VM_NAME" \
+        --description https://github.com/ZeePal/agentwrap \
+        --ostype Ubuntu_64 \
+        --memory "$VM_MEMORY" --nestedpaging on \
+        --cpus "$VM_CPUS" --cpu-profile host --pae on --longmode on \
+        --acpi on --ioapic on --x2apic on --firmware efi --rtcuseutc on \
+        --boot1 dvd --boot2 disk --boot3 none --boot4 none \
+        --nic1 hostonly --nictype1 virtio \
+        --host-only-adapter1 "$VM_HOSTONLY_IF" \
+        --graphicscontroller vmsvga --vram 16 --monitorcount 1 \
+        --audio-enabled off \
+        --clipboard-mode disabled --draganddrop disabled
+
+    # Add root disk
+    VBoxManage storagectl "$VM_NAME" \
+        --name "SATA Controller" \
+        --add sata --portcount 3 \
+        --hostiocache on --bootable on
+    VBoxManage createmedium disk --size "$VM_DISK_SIZE_MB" \
+        --filename "$VM_DISK"
+    VBoxManage storageattach "$VM_NAME" --storagectl "SATA Controller" \
+        --type hdd --port 0 --device 0 --nonrotational on \
+        --medium "$VM_DISK"
+
+    # Attach Ubuntu Server ISO + cloud-init seed ISO
+    VBoxManage storageattach "$VM_NAME" --storagectl "SATA Controller" \
+        --type dvddrive --port 1 --device 0 \
+        --medium "$VM_ISO"
+    cloud-localds "$VM_USER_DATA_ISO" "${VM_DIR}/user_data.yaml"
+    VBoxManage storageattach "$VM_NAME" --storagectl "SATA Controller" \
+        --type dvddrive --port 2 --device 0 \
+        --medium "$VM_USER_DATA_ISO"
+
+    # Configure shared folders
+    VBoxManage sharedfolder add "$VM_NAME" \
+        --name agentwrap \
+        --hostpath "$REPO_DIR" \
+        --auto-mount-point /mnt/agentwrap \
+        --automount --readonly
+    VBoxManage sharedfolder add "$VM_NAME" \
+        --name output \
+        --hostpath "$VM_OUTPUT" \
+        --auto-mount-point /mnt/output \
+        --automount
+
+    # Run autoinstall & first-boot provisioning until guest shuts down
+    vm_start_vm
+    while vm_is_running; do
+        echo "Waiting for autoinstall & user_data to finish..."
+        sleep 10
+    done
+
+    # Detach install & seed ISOs
+    VBoxManage storageattach "$VM_NAME" --storagectl "SATA Controller" \
+        --type dvddrive --port 1 --device 0 \
+        --medium none
+    VBoxManage storageattach "$VM_NAME" --storagectl "SATA Controller" \
+        --type dvddrive --port 2 --device 0 \
+        --medium none
+
+    # Take protected clean-base snapshot
+    VBoxManage snapshot "$VM_NAME" take clean-base \
+        --description "Clean Ubuntu ${VM_VERSION} Server base for agentwrap tests"
+}
+
+case "${1:-build}" in
+    setup-net) setup_net ;;
+    build)     build_vm ;;
+    *)
+        echo "Usage: $(basename "$0") <setup-net|build>" >&2
+        exit 2
+        ;;
+esac

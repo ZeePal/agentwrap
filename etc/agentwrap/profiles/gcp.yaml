@@ -1,0 +1,57 @@
+schema_version: 1
+description: Short-lived GCP access token
+
+# Mints a short-lived access token via `gcloud` on the host.
+# Default (or unset) config may only be used with a service account (*.iam.gserviceaccount.com).
+# To use personal creds explicitly, select a non-default named gcloud config.
+#
+# Host env inputs (vendor vars take precedence over shorthands):
+#   CLOUDSDK_ACTIVE_CONFIG_NAME=dev-readonly        # named gcloud config (non-default allows personal creds)
+#   CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=...   # full SA email to impersonate
+#   GCP_CONFIG=dev-readonly                         # shorthand for CLOUDSDK_ACTIVE_CONFIG_NAME
+#   GCP_SA=my-project/readonly-sa                   # shorthand for CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT
+
+environment:
+  variables-add:
+    CLOUDSDK_AUTH_ACCESS_TOKEN:
+      type: command_output
+      source: gcp_token
+    GOOGLE_OAUTH_ACCESS_TOKEN:
+      type: command_output
+      source: gcp_token
+  commands-add:
+    gcp_token:
+      shell: |
+        die() { echo "ERROR: $*" >&2; exit 1; }
+
+        config="${CLOUDSDK_ACTIVE_CONFIG_NAME:-${GCP_CONFIG:-}}"
+        sa="${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-${GCP_SA:-}}"
+
+        if [[ -n "$config" ]]; then
+          export CLOUDSDK_ACTIVE_CONFIG_NAME="$config"
+        fi
+
+        # Expand "project/sa" shorthand into a full service account email
+        if [[ "$sa" == */* ]]; then
+          if [[ "$sa" == */*/* || -z "${sa%%/*}" || -z "${sa#*/}" ]]; then
+            die "invalid service account (expected project/sa or email)"
+          fi
+          sa="${sa#*/}@${sa%%/*}.iam.gserviceaccount.com"
+        fi
+
+        if [[ -n "$sa" ]]; then
+          if [[ "$sa" != *@* ]]; then
+            die "invalid service account (expected project/sa or email)"
+          fi
+          export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="$sa"
+        elif [[ -z "$config" || "$config" == "default" ]]; then
+          raw="$(gcloud config list --format='value[separator=|](auth.impersonate_service_account,core.account)' 2>/dev/null || true)"
+          IFS='|' read -r imp acct <<< "$raw"
+          email="${imp:-$acct}"
+          if [[ "$email" != *.iam.gserviceaccount.com ]]; then
+            die "refusing personal creds on default/ambient config; set CLOUDSDK_ACTIVE_CONFIG_NAME (non-default) / GCP_CONFIG, or CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT / GCP_SA"
+          fi
+        fi
+
+        exec gcloud auth print-access-token
+      format: text

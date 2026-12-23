@@ -1,0 +1,6 @@
+schema_version: 1
+description: Direct host network
+allow_from_env: false
+
+network:
+  mode: host

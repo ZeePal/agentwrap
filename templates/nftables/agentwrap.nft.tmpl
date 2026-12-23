@@ -1,0 +1,198 @@
+# /etc/nftables.d/agentwrap.nft: self-contained agentwrap egress/host-input guard
+# Replace @ALLOWED_UPLINKS@ with your host's approved uplink interface(s), e.g. "eth0", "wlp58s0".
+# Reload via `systemctl reload nftables` (which runs /etc/nftables.conf with `flush ruleset`).
+
+define agentwrap_allowed_uplinks = {
+    @ALLOWED_UPLINKS@
+}
+
+define agentwrap_host_interfaces = {
+    "awhost0",
+}
+
+table inet agentwrap
+delete table inet agentwrap
+
+table ip agentwrap_nat
+delete table ip agentwrap_nat
+
+# Delegate awhost0 forwarding through the host's default-drop `table inet filter` forward chain
+# so `/etc/nftables.conf` only needs `policy drop;` + `include "/etc/nftables.d/*.nft"`.
+table inet filter {
+    chain forward {
+        iifname "awhost0" accept comment "delegated to table inet agentwrap"
+        oifname "awhost0" ct state established,related accept comment "delegated to table inet agentwrap"
+    }
+}
+
+table inet agentwrap {
+    set agentwrap_cidrs {
+        type ipv4_addr
+        flags interval
+        elements = {
+            169.254.100.0/30,
+        }
+    }
+
+    set agentwrap_allowed_private_tcp_ipv4 {
+        type ipv4_addr . inet_service
+        flags interval
+        # elements = {
+        #     192.168.0.1 . 443,
+        #     192.168.0.0/24 . 80,
+        # }
+    }
+
+    set agentwrap_allowed_private_udp_ipv4 {
+        type ipv4_addr . inet_service
+        flags interval
+        # elements = {
+        #     192.168.0.1 . 53,
+        #     192.168.0.0/24 . 53,
+        # }
+    }
+
+    # Services bound specifically to 169.254.100.1 (preferred: DNS + authenticated local host bridges).
+    # Every non-DNS service exposed here MUST enforce strong authentication (shared across all sandboxes).
+    set agentwrap_allowed_host_tcp_ports {
+        type inet_service
+        flags interval
+        elements = {
+            @ALLOWED_HOST_TCP_PORTS@
+            # 8080,       # example authenticated local bridge
+            # 9000-9010,  # example authenticated bridge range
+        }
+    }
+
+    set agentwrap_allowed_host_udp_ports {
+        type inet_service
+        flags interval
+        elements = {
+            53,
+        }
+    }
+
+    # Optional: services bound to another non-loopback host NIC IP (e.g., Wi-Fi/LAN) rather than 169.254.100.1.
+    # Empty by default; prefer binding bridges to 169.254.100.1 and using agentwrap_allowed_host_*_ports above.
+    set agentwrap_allowed_any_host_ip_tcp_ports {
+        type inet_service
+        flags interval
+@ALLOWED_ANY_HOST_IP_TCP_PORTS_LINE@
+        # elements = {
+        #     8080,
+        #     9000-9010,
+        # }
+    }
+
+    set agentwrap_allowed_any_host_ip_udp_ports {
+        type inet_service
+        flags interval
+        # elements = {
+        #     5353,
+        # }
+    }
+
+    set agentwrap_blocked_ipv4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8,        # RFC 1122 "this network"
+            10.0.0.0/8,       # RFC 1918 private-use
+            172.16.0.0/12,    # RFC 1918 private-use
+            192.168.0.0/16,   # RFC 1918 private-use
+            127.0.0.0/8,      # RFC 1122 loopback
+            100.64.0.0/10,    # RFC 6598 CGNAT / shared address space
+            169.254.0.0/16,   # RFC 3927 link-local
+            192.0.0.0/24,     # RFC 6890 IETF protocol assignments (DS-Lite, PCP)
+            192.0.2.0/24,     # RFC 5737 TEST-NET-1
+            198.18.0.0/15,    # RFC 2544 benchmarking
+            198.51.100.0/24,  # RFC 5737 TEST-NET-2
+            203.0.113.0/24,   # RFC 5737 TEST-NET-3
+            224.0.0.0/4,      # RFC 5771 multicast
+            240.0.0.0/4,      # RFC 1112 reserved
+        }
+    }
+
+    set agentwrap_allowed_uplinks {
+        type ifname
+        elements = $agentwrap_allowed_uplinks
+    }
+
+    set agentwrap_host_interfaces {
+        type ifname
+        elements = $agentwrap_host_interfaces
+    }
+
+    # Share the log budget across all sandbox drops; keep unconditional drop separate.
+    chain agentwrap_drop {
+        limit rate 5/second burst 10 packets log prefix "agentwrap-drop: "
+        drop
+    }
+
+    chain agentwrap_input {
+        # Quiet host-origin mDNS multicast noise without logging
+        ip saddr 169.254.100.1 ip daddr 224.0.0.251 udp sport 5353 udp dport 5353 drop
+        ip6 saddr fe80::/10 ip6 daddr ff02::fb fib saddr type local udp sport 5353 udp dport 5353 drop
+        # Unconditionally block non-IPv4 (all IPv6) and invalid conntrack states
+        meta nfproto != ipv4 counter jump agentwrap_drop
+        ct state invalid counter jump agentwrap_drop
+        # Preferred: allow only 169.254.100.2 -> 169.254.100.1 on allowlisted ports
+        ip saddr 169.254.100.2 ip daddr 169.254.100.1 meta l4proto tcp tcp dport @agentwrap_allowed_host_tcp_ports counter accept
+        ip saddr 169.254.100.2 ip daddr 169.254.100.1 meta l4proto udp udp dport @agentwrap_allowed_host_udp_ports counter accept
+        # Optional: allow services bound to another non-loopback host NIC IP (never 127.0.0.0/8)
+        ip saddr 169.254.100.2 ip daddr != 127.0.0.0/8 meta l4proto tcp tcp dport @agentwrap_allowed_any_host_ip_tcp_ports counter accept
+        ip saddr 169.254.100.2 ip daddr != 127.0.0.0/8 meta l4proto udp udp dport @agentwrap_allowed_any_host_ip_udp_ports counter accept
+        counter jump agentwrap_drop
+    }
+
+    chain agentwrap_forward {
+        # Unconditionally block non-IPv4 (all IPv6, including LAN GUAs) and invalid states
+        meta nfproto != ipv4 counter jump agentwrap_drop
+        ct state invalid counter jump agentwrap_drop
+        # Return traffic strictly to the sandbox IP on awhost0
+        oifname @agentwrap_host_interfaces ip daddr 169.254.100.2 ct state established,related counter accept
+        # Outbound traffic strictly from the sandbox IP on awhost0
+        iifname @agentwrap_host_interfaces ip saddr != 169.254.100.2 counter jump agentwrap_drop
+        iifname @agentwrap_host_interfaces meta l4proto tcp ip daddr . tcp dport @agentwrap_allowed_private_tcp_ipv4 counter accept
+        iifname @agentwrap_host_interfaces meta l4proto udp ip daddr . udp dport @agentwrap_allowed_private_udp_ipv4 counter accept
+        iifname @agentwrap_host_interfaces ip daddr @agentwrap_blocked_ipv4 counter jump agentwrap_drop
+        iifname @agentwrap_host_interfaces oifname @agentwrap_allowed_uplinks counter accept
+        counter jump agentwrap_drop
+    }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname @agentwrap_host_interfaces jump agentwrap_input comment "agentwrap host-input guard"
+        ip saddr @agentwrap_cidrs drop comment "block spoofed agentwrap cidr"
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname @agentwrap_host_interfaces jump agentwrap_forward comment "agentwrap egress guard"
+        oifname @agentwrap_host_interfaces jump agentwrap_forward comment "agentwrap return guard"
+        ip saddr @agentwrap_cidrs drop comment "block spoofed agentwrap cidr src"
+        ip daddr @agentwrap_cidrs drop comment "block spoofed agentwrap cidr dst"
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        oifname != "lo" oifname != @agentwrap_host_interfaces ip daddr @agentwrap_cidrs drop comment "prevent agentwrap cidr leak"
+    }
+}
+
+table ip agentwrap_nat {
+    set agentwrap_allowed_uplinks {
+        type ifname
+        elements = $agentwrap_allowed_uplinks
+    }
+
+    set agentwrap_host_interfaces {
+        type ifname
+        elements = $agentwrap_host_interfaces
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname @agentwrap_host_interfaces oifname @agentwrap_allowed_uplinks counter masquerade
+    }
+}

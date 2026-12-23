@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+umask 022
+
+CONF_DIR="/etc/agentwrap"
+CONF_FILE="/etc/agentwrap/agentwrap.conf"
+
+die() {
+    echo "agentwrap-netns-init: $*" >&2
+    exit 1
+}
+
+verify_root_path() {
+    local path="$1"
+    local expect_type="$2"
+    [[ ! -L "$path" ]] || die "$path must not be a symlink"
+    if [[ "$expect_type" == "dir" ]]; then
+        [[ -d "$path" ]] || die "$path must be a directory"
+    else
+        [[ -f "$path" ]] || die "$path must be a regular file"
+    fi
+    local uid gid mode
+    read -r uid gid mode < <(stat -c '%u %g %a' "$path")
+    [[ "$uid" -eq 0 && "$gid" -eq 0 ]] || die "$path must be owned by root:root (found ${uid}:${gid})"
+    (( (8#$mode & 022) == 0 )) || die "$path must not be group- or world-writable (mode $mode)"
+}
+
+load_agentwrap_conf() {
+    verify_root_path "$CONF_DIR" dir
+    verify_root_path "$CONF_FILE" file
+
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ ! "$line" =~ ^([A-Z0-9_]+)=\"([^\"]*)\"$ ]]; then
+            die "malformed line in $CONF_FILE: $line"
+        fi
+        key="${BASH_REMATCH[1]}"
+        val="${BASH_REMATCH[2]}"
+        case "$key" in
+            AGENTWRAP_PREFIX|AGENTWRAP_BIN|AGENTWRAP_ROOT_HELPER_PATH|AGENTWRAP_ROOTFS_DIR|AGENTWRAP_TEMPLATES_DIR|\
+            NETNS_NAME|NETNS_PATH|HOST_VETH_NAME|NS_VETH_NAME|HOST_VETH_ADDR_CIDR|NS_VETH_ADDR_CIDR|NS_GATEWAY_ADDR)
+                printf -v "$key" '%s' "$val"
+                ;;
+            *)
+                die "unexpected key '$key' in $CONF_FILE"
+                ;;
+        esac
+    done < "$CONF_FILE"
+
+    for key in NETNS_NAME NETNS_PATH HOST_VETH_NAME NS_VETH_NAME HOST_VETH_ADDR_CIDR NS_VETH_ADDR_CIDR NS_GATEWAY_ADDR; do
+        [[ -n "${!key:-}" ]] || die "missing required key $key in $CONF_FILE"
+    done
+}
+
+main() {
+    [[ "$(id -u)" -eq 0 ]] || die "must run as root"
+    load_agentwrap_conf
+
+    # 1. Ensure /run/netns is 0755 so unprivileged Phase 2 can stat /run/netns/agentwrap.
+    mkdir -p /run/netns
+    chmod 0755 /run/netns
+
+    # 2. Ensure target network namespace exists.
+    if [[ ! -e "$NETNS_PATH" ]]; then
+        ip netns add "$NETNS_NAME"
+    fi
+
+    # 3. Ensure veth pair exists cleanly (heal partial/stale host-only state).
+    local host_exists=0 ns_exists=0
+    ip link show dev "$HOST_VETH_NAME" >/dev/null 2>&1 && host_exists=1
+    ip -n "$NETNS_NAME" link show dev "$NS_VETH_NAME" >/dev/null 2>&1 && ns_exists=1
+
+    if (( host_exists == 1 && ns_exists == 0 )); then
+        ip link delete dev "$HOST_VETH_NAME"
+        host_exists=0
+    elif (( host_exists == 0 && ns_exists == 1 )); then
+        ip -n "$NETNS_NAME" link delete dev "$NS_VETH_NAME"
+        ns_exists=0
+    fi
+
+    if (( host_exists == 0 && ns_exists == 0 )); then
+        ip link add "$HOST_VETH_NAME" type veth peer name "$NS_VETH_NAME"
+        ip link set "$NS_VETH_NAME" netns "$NETNS_NAME"
+    fi
+
+    # 4. Safe per-interface & netns sysctls BEFORE bringing links UP (avoids transient IPv6 RS/mDNS).
+    ip netns exec "$NETNS_NAME" sysctl -q -w \
+        net.ipv6.conf.all.disable_ipv6=1 \
+        net.ipv6.conf.default.disable_ipv6=1 \
+        net.ipv6.conf.lo.disable_ipv6=1
+
+    sysctl -q -w \
+        "net.ipv6.conf.${HOST_VETH_NAME}.disable_ipv6=1" \
+        "net.ipv4.conf.${HOST_VETH_NAME}.rp_filter=1" \
+        "net.ipv4.conf.${HOST_VETH_NAME}.route_localnet=0" \
+        "net.ipv4.conf.${HOST_VETH_NAME}.accept_redirects=0" \
+        "net.ipv4.conf.${HOST_VETH_NAME}.send_redirects=0" \
+        net.ipv4.ip_forward=1
+
+    # 5. Configure host side.
+    ip addr replace "$HOST_VETH_ADDR_CIDR" dev "$HOST_VETH_NAME"
+    ip link set "$HOST_VETH_NAME" up
+
+    # 6. Quiet systemd-resolved mDNS/LLMNR on host veth if systemd-resolved is active.
+    if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        resolvectl mdns "$HOST_VETH_NAME" no >/dev/null 2>&1 || true
+        resolvectl llmnr "$HOST_VETH_NAME" no >/dev/null 2>&1 || true
+    fi
+
+    # 7. Configure namespace side.
+    ip -n "$NETNS_NAME" link set lo up
+    ip -n "$NETNS_NAME" addr replace "$NS_VETH_ADDR_CIDR" dev "$NS_VETH_NAME"
+    ip -n "$NETNS_NAME" link set "$NS_VETH_NAME" up
+    ip -n "$NETNS_NAME" route replace default via "$NS_GATEWAY_ADDR" dev "$NS_VETH_NAME"
+}
+
+main "$@"

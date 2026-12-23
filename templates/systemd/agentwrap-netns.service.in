@@ -1,0 +1,13 @@
+[Unit]
+Description=Initialize shared agentwrap network namespace
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXECDIR@/agentwrap/agentwrap-netns-init
+ExecReload=@LIBEXECDIR@/agentwrap/agentwrap-netns-reset
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

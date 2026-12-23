@@ -1,0 +1,14 @@
+schema_version: 1
+description: Claude Code CLI
+allow_from_env: false
+
+filesystem:
+  paths-add:
+    "~/.claude": write
+    "~/.claude.json": write
+    "~/.local/bin/claude": read
+    "~/.local/share/claude": read
+
+environment:
+  path-prepend:
+    - ~/.local/bin

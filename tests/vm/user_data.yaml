@@ -1,0 +1,44 @@
+#cloud-config
+bootcmd:
+  - [sh, -c, 'echo "$(cat /proc/cmdline) autoinstall" >/root/.cmdline']
+  - [mount, --no-mtab, --bind, -o, ro, /root/.cmdline, /proc/cmdline]
+
+autoinstall:
+  version: 1
+  identity:
+    realname: ZeePal Test
+    hostname: test-agentwrap
+    username: zptest
+    password: $6$KC6CCjB9ayl7o4Ws$15BCDRTQb5M53Qv3j9B69INP9S2fnLwjysNIE2OndZEQR.PoxeaGxuAQl9IC4Q3mATUhwdoSb7frZ4034tdd0/ # "test"
+  ssh:
+    install-server: true
+    allow-pw: true
+  timezone: Australia/Melbourne
+  late-commands:
+    - curtin in-target --target=/target -- apt-get update
+    - >-
+      curtin in-target --target=/target -- apt-get install -y
+      virtualbox-guest-utils bubblewrap nftables iproute2 sudo
+      curl python3 git make shellcheck ca-certificates
+
+  shutdown: reboot
+
+  user-data:
+    bootcmd:
+      - lvresize --resizefs -l +100%FREE /dev/ubuntu-vg/ubuntu-lv
+
+    runcmd:
+      # Grant shared-folder access to primary test user
+      - adduser zptest vboxsf
+
+      # Secondary unprivileged user (no sudo, not in agentwrap) for multi-user isolation tests
+      - useradd -m -s /bin/bash zptest2
+      - sh -c 'printf "zptest2:test\n" | chpasswd'
+      - adduser zptest2 vboxsf
+
+      # Ensure /run/user/<uid> exists on headless boots for systemd runtime-dir handoff tests
+      - mkdir -p /var/lib/systemd/linger
+      - touch /var/lib/systemd/linger/zptest
+
+      # Power off after first-boot provisioning so Makefile can take clean-base snapshot
+      - shutdown -h now

@@ -1,0 +1,16 @@
+schema_version: 1
+description: Antigravity CLI
+allow_from_env: false
+
+filesystem:
+  paths-add:
+    "~/.gemini/AGENTS.md": read
+    "~/.gemini/GEMINI.md": read
+    "~/.gemini/config": read
+    "~/.gemini/antigravity-cli": write
+    "~/.gemini/config/projects": write
+    "~/.local/bin/agy": read
+
+environment:
+  path-prepend:
+    - ~/.local/bin

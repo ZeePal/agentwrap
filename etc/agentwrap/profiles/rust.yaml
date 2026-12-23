@@ -1,0 +1,16 @@
+schema_version: 1
+description: Rust and Cargo toolchain
+
+filesystem:
+  paths-add:
+    '~/.rustup': read
+    '~/.cargo/bin': read
+    '/var/cache/agentwrap/cargo': { mode: cache, name: cargo }
+
+environment:
+  path-prepend:
+    - ~/.cargo/bin
+  variables-add:
+    CARGO_HOME:
+      type: set
+      value: /var/cache/agentwrap/cargo

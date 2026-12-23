@@ -1,0 +1,19 @@
+# /etc/agentwrap/agentwrap.conf (root:root 0644)
+# Parsed strictly as allowlisted KEY="VALUE" lines by host scripts after ownership/permission verification (never sourced as shell code).
+# NEVER read by agentwrap-root (which hardcodes NETNS_NAME and AGENTWRAP_BIN).
+
+AGENTWRAP_PREFIX="@PREFIX@"
+AGENTWRAP_BIN="@BINDIR@/agentwrap"
+AGENTWRAP_ROOT_HELPER_PATH="@LIBEXECDIR@/agentwrap/agentwrap-root"
+AGENTWRAP_ROOTFS_DIR="@DATADIR@/agentwrap/rootfs"
+AGENTWRAP_TEMPLATES_DIR="@DATADIR@/agentwrap/templates"
+
+NETNS_NAME="agentwrap"
+NETNS_PATH="/run/netns/agentwrap"
+
+HOST_VETH_NAME="awhost0"
+NS_VETH_NAME="awns0"
+
+HOST_VETH_ADDR_CIDR="169.254.100.1/30"
+NS_VETH_ADDR_CIDR="169.254.100.2/30"
+NS_GATEWAY_ADDR="169.254.100.1"

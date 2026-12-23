@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+umask 022
+NETNS_NAME="agentwrap"
+NETNS_PATH="/run/netns/$NETNS_NAME"
+AGENTWRAP_BIN="@BINDIR@/agentwrap"
+
+case "${SUDO_UID:-}" in
+    ''|*[!0-9]*)
+        echo "agentwrap-root: invalid SUDO_UID" >&2
+        exit 1
+        ;;
+esac
+
+case "${SUDO_GID:-}" in
+    ''|*[!0-9]*)
+        echo "agentwrap-root: invalid SUDO_GID" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$SUDO_UID" -eq 0 ] || [ "$SUDO_GID" -eq 0 ]; then
+    echo "agentwrap-root: refusing to run for uid/gid 0" >&2
+    exit 1
+fi
+
+if [ $# -ne 1 ]; then
+    echo "agentwrap-root: expected 1 handoff id" >&2
+    exit 1
+fi
+
+case "$1" in
+    ''|*[!0-9a-f]*)
+        echo "agentwrap-root: invalid handoff id" >&2
+        exit 1
+        ;;
+esac
+
+if [ "${#1}" -ne 32 ]; then
+    echo "agentwrap-root: invalid handoff id length" >&2
+    exit 1
+fi
+
+exec nsenter --net="$NETNS_PATH" -- \
+    setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups --no-new-privs -- \
+    "$AGENTWRAP_BIN" --handoff-id="$1"

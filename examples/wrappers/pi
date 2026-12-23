@@ -1,0 +1,3 @@
+#!/bin/sh
+# Place this wrapper in a PATH directory ahead of ~/.local/bin (e.g. ~/bin/) to avoid self-recursion.
+exec agentwrap -p pi ~/.local/bin/pi "$@"

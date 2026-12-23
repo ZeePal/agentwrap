@@ -1,0 +1,6 @@
+/target/
+/dist/
+__pycache__/
+.pytest_cache/
+tests/vm/user_data*.iso
+tests/vm/output/

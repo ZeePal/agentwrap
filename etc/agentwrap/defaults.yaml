@@ -1,0 +1,44 @@
+schema_version: 1
+description: System baseline
+
+workspace:
+  primary: git
+
+filesystem:
+  paths:
+    "/dev/shm": { mode: tmpfs, size: 512m }
+    "/tmp": { mode: ephemeral, name: tmp }
+    "/run": { mode: tmpfs, size: 64m }
+    "/etc/fonts": read
+    "~/.cache": { mode: cache, name: xdg-cache }
+    "~/.local/state": { mode: cache, name: xdg-state }
+    ":workspace": write
+    ":workspace/.git": read
+    ":workspace/.codex": { mode: read, if_missing: reserve }
+    ":workspace/.agents": { mode: read, if_missing: reserve }
+    ":workspace/.claude": { mode: read, if_missing: reserve }
+    ":workspace/.gemini": { mode: read, if_missing: reserve }
+    ":workspace/.pi/settings.json": { mode: read, if_missing: reserve }
+
+network:
+  mode: isolated
+
+environment:
+  path:
+    - /usr/local/sbin
+    - /usr/local/bin
+    - /usr/sbin
+    - /usr/bin
+    - /sbin
+    - /bin
+  variables:
+    HOME: pass
+    USER: pass
+    LOGNAME: pass
+    SHELL: pass
+    TERM: pass
+    COLORTERM: pass
+    TERMINFO: pass
+    TERM_PROGRAM: pass
+    TERM_PROGRAM_VERSION: pass
+    LANG: pass

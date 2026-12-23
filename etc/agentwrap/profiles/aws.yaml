@@ -1,0 +1,38 @@
+schema_version: 1
+description: Short-lived AWS credentials
+
+# Host env inputs (optional; falls back to standard AWS CLI config):
+#   AWS_PROFILE=dev-readonly           # named profile from ~/.aws/config
+#   AWS_REGION / AWS_DEFAULT_REGION    # also passed through into sandbox
+
+filesystem:
+  paths-add:
+    "~/.aws/config": read
+
+environment:
+  variables-add:
+    AWS_REGION: pass
+    AWS_DEFAULT_REGION: pass
+    AWS_ACCESS_KEY_ID:
+      type: command_output
+      source: aws_credentials
+      key: AccessKeyId
+    AWS_SECRET_ACCESS_KEY:
+      type: command_output
+      source: aws_credentials
+      key: SecretAccessKey
+    # Optional so both temporary STS/SSO creds and static IAM user keys work
+    AWS_SESSION_TOKEN:
+      type: command_output
+      source: aws_credentials
+      key: SessionToken
+      required: false
+    AWS_CREDENTIAL_EXPIRATION:
+      type: command_output
+      source: aws_credentials
+      key: Expiration
+      required: false
+  commands-add:
+    aws_credentials:
+      argv: [aws, configure, export-credentials, --format, json]
+      format: json

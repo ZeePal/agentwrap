@@ -1,0 +1,19 @@
+schema_version: 1
+description: Go toolchain
+
+filesystem:
+  paths-add:
+    '~/go/bin': read
+    '/var/cache/agentwrap/go': { mode: cache, name: go }
+    '/var/cache/agentwrap/go-build': { mode: cache, name: go-build }
+
+environment:
+  path-prepend:
+    - ~/go/bin
+  variables-add:
+    GOPATH:
+      type: set
+      value: /var/cache/agentwrap/go
+    GOCACHE:
+      type: set
+      value: /var/cache/agentwrap/go-build

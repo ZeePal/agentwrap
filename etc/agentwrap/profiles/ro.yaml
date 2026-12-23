@@ -1,0 +1,6 @@
+schema_version: 1
+description: Read-only workspace
+
+filesystem:
+  paths-add:
+    ':workspace': read

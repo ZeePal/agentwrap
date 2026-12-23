@@ -1,0 +1,21 @@
+schema_version: 1
+description: Python toolchain (pip/uv/pipx)
+
+filesystem:
+  paths-add:
+    '~/.local/bin': read
+    '~/.local/share/pipx': read
+    '~/.local/share/uv': read
+    '/var/cache/agentwrap/pip': { mode: cache, name: pip }
+    '/var/cache/agentwrap/uv': { mode: cache, name: uv }
+
+environment:
+  path-prepend:
+    - ~/.local/bin
+  variables-add:
+    PIP_CACHE_DIR:
+      type: set
+      value: /var/cache/agentwrap/pip
+    UV_CACHE_DIR:
+      type: set
+      value: /var/cache/agentwrap/uv

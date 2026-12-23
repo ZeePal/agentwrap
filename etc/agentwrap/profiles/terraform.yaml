@@ -1,0 +1,13 @@
+schema_version: 1
+description: Terraform toolchain
+
+filesystem:
+  paths-add:
+    "~/.terraform.d/plugin-cache": read
+
+environment:
+  variables-add:
+    TF_PLUGIN_CACHE_DIR:
+      type: set
+      value: ~/.terraform.d/plugin-cache
+      expand_tilde: true

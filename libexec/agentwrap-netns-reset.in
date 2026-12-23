@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+umask 022
+
+CONF_DIR="/etc/agentwrap"
+CONF_FILE="/etc/agentwrap/agentwrap.conf"
+NETNS_INIT="@LIBEXECDIR@/agentwrap/agentwrap-netns-init"
+
+die() {
+    echo "agentwrap-netns-reset: $*" >&2
+    exit 1
+}
+
+verify_root_path() {
+    local path="$1"
+    local expect_type="$2"
+    [[ ! -L "$path" ]] || die "$path must not be a symlink"
+    if [[ "$expect_type" == "dir" ]]; then
+        [[ -d "$path" ]] || die "$path must be a directory"
+    else
+        [[ -f "$path" ]] || die "$path must be a regular file"
+    fi
+    local uid gid mode
+    read -r uid gid mode < <(stat -c '%u %g %a' "$path")
+    [[ "$uid" -eq 0 && "$gid" -eq 0 ]] || die "$path must be owned by root:root"
+    (( (8#$mode & 022) == 0 )) || die "$path must not be group- or world-writable"
+}
+
+load_conf() {
+    verify_root_path "$CONF_DIR" dir
+    verify_root_path "$CONF_FILE" file
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ "$line" =~ ^([A-Z0-9_]+)=\"([^\"]*)\"$ ]] || die "malformed line in $CONF_FILE"
+        key="${BASH_REMATCH[1]}"
+        val="${BASH_REMATCH[2]}"
+        case "$key" in
+            NETNS_NAME|HOST_VETH_NAME) printf -v "$key" '%s' "$val" ;;
+            *) ;;
+        esac
+    done < "$CONF_FILE"
+    [[ -n "${NETNS_NAME:-}" && -n "${HOST_VETH_NAME:-}" ]] || die "missing NETNS_NAME/HOST_VETH_NAME"
+}
+
+[[ "$(id -u)" -eq 0 ]] || die "must run as root"
+load_conf
+
+ip link delete dev "$HOST_VETH_NAME" 2>/dev/null || true
+ip netns delete "$NETNS_NAME" 2>/dev/null || true
+
+exec "$NETNS_INIT"

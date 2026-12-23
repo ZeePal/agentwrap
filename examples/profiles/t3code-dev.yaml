@@ -1,0 +1,26 @@
+schema_version: 1
+description: T3 Code dev
+extends: t3code-common
+
+# SECURITY WARNING - SANDBOX ESCAPE RISK:
+# These profiles are intentionally shipped only in examples/ (never /etc/agentwrap/profiles/).
+# Bridging a sandboxed agent to T3 Code's host-side MCP server gives it a channel outside
+# the sandbox. By default T3 Code serves `/mcp` on the main web/WS HTTP listener and exposes
+# privileged host actions (launching threads/projects/worktrees in arbitrary paths, reading
+# sibling threads, controlling the host browser, or invoking host device tools).
+#
+# Before copying into ~/.config/agentwrap/profiles/:
+#   1. Host firewall: bind T3 Code's MCP listener on 169.254.100.1:<port> (preferred) and
+#      allowlist that port in /etc/nftables.d/agentwrap.nft (`agentwrap_allowed_host_tcp_ports`).
+#   2. MCP lockdown: restrict which MCP tools/paths T3 Code exposes to sandboxed agents,
+#      or explicitly accept the host-escape risk of exposing the full T3 Code MCP server.
+
+filesystem:
+  paths-add:
+    "~/.t3/dev/attachments": read
+    "~/.t3/dev/triage": read
+    "~/.t3/dev/providers/antigravity": write
+    "~/.t3/dev/providers/codex": write
+    "~/.t3/dev/antigravity-tmp": write
+    # Optional: device automation shims (connects to host device daemon; omit unless needed)
+    # "~/.t3/dev/device": read

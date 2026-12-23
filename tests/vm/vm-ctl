@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+cmd_install_examples() {
+    local ip
+    ip="$(vm_ssh_wait)"
+    # shellcheck disable=SC2016 # $HOME expands inside the guest shell.
+    vm_ssh "$ip" 'install -d -m 0700 "$HOME/.config/agentwrap/profiles" && install -m 0600 /mnt/agentwrap/examples/defaults.yaml "$HOME/.config/agentwrap/defaults.yaml" && for f in /mnt/agentwrap/examples/profiles/*.yaml; do install -m 0600 "$f" "$HOME/.config/agentwrap/profiles/$(basename "$f")"; done && agentwrap --check'
+}
+
+cmd_test() {
+    local ip deb
+    ip="$(vm_ssh_wait)"
+    deb="$(vm_find_deb)"
+    if [[ -n "$deb" ]]; then
+        vm_install_deb "$ip"
+    fi
+    vm_ssh "$ip" "printf '%s\n' '${VM_SSH_PASS}' | sudo -S agentwrap-check && agentwrap-test"
+}
+
+cmd_live_test_run() {
+    local ip="$1"
+    local extra=""
+    if [[ -n "$HARNESS" ]]; then
+        extra="--harness ${HARNESS}"
+    fi
+    vm_ssh "$ip" "agentwrap-test -s live ${extra}"
+}
+
+# Safe all-in-one live cred test: boots VM if needed, installs latest .deb (if built),
+# streams host creds over SSH, runs `agentwrap-test -s live`, and ALWAYS powers off +
+# restores VM_SNAPSHOT (default: harnesses) in an EXIT trap so cred blocks never persist.
+cmd_live_test() {
+    cleanup() {
+        local rc=$?
+        set +e
+        trap - EXIT INT TERM
+        echo "Restoring snapshot '${VM_SNAPSHOT}' on '${VM_NAME}' to discard VM disk blocks..." >&2
+        vm_restore_snapshot "$VM_SNAPSHOT"
+        exit "$rc"
+    }
+
+    if ! vm_is_running; then
+        vm_start_vm
+    fi
+    trap cleanup EXIT INT TERM
+
+    local ip deb
+    ip="$(vm_ssh_wait)"
+    deb="$(vm_find_deb)"
+    if [[ -n "$deb" ]]; then
+        vm_install_deb "$ip"
+    else
+        echo "WARN: no .deb in ${REPO_DIR}/dist/; testing version installed in snapshot '${VM_SNAPSHOT}'" >&2
+    fi
+
+    vm_push_creds "$ip"
+    cmd_live_test_run "$ip"
+}
+
+cmd_destroy() {
+    VBoxManage controlvm "$VM_NAME" poweroff || true
+    VBoxManage unregistervm --delete "$VM_NAME" || true
+    VBoxManage closemedium --delete disk "$VM_DISK" || true
+    rm -rf "${VM_FOLDER:?}/${VM_NAME:?}" "${VM_OUTPUT:?}" "${VM_USER_DATA_ISO:?}"
+}
+
+case "${1:-}" in
+    start)            vm_start_vm ;;
+    stop)             VBoxManage controlvm "$VM_NAME" poweroff ;;
+    status)           VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -E '^(name|VMState|CurrentSnapshotName)=' ;;
+    ip)               vm_get_ip ;;
+    ssh-wait)         vm_ssh_wait >/dev/null ;;
+    ssh)              ip="$(vm_ssh_wait)"; vm_ssh "$ip" ;;
+    reset)            vm_restore_snapshot clean-base && vm_start_vm ;;
+    restore)          vm_restore_snapshot "$VM_SNAPSHOT" ;;
+    install-deb)      ip="$(vm_ssh_wait)"; vm_install_deb "$ip" ;;
+    install-examples) cmd_install_examples ;;
+    test)             cmd_test ;;
+    push-creds)       ip="$(vm_ssh_wait)"; vm_push_creds "$ip" ;;
+    live-test-run)    ip="$(vm_ssh_wait)"; cmd_live_test_run "$ip" ;;
+    live-test)        cmd_live_test ;;
+    destroy)          cmd_destroy ;;
+    *)
+        echo "Usage: $(basename "$0") <start|stop|status|ip|ssh-wait|ssh|reset|restore|install-deb|install-examples|test|push-creds|live-test-run|live-test|destroy>" >&2
+        exit 2
+        ;;
+esac

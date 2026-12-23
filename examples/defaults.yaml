@@ -1,0 +1,34 @@
+schema_version: 1
+description: Personal baseline
+# User ~/.config/agentwrap/defaults.yaml must set `extends` explicitly:
+# include `system:defaults`, include `-system:defaults` to opt out while extending
+# other profiles, or use `extends: []` to replace system defaults with no parents.
+# Plain `<name>` resolves ~/.config/agentwrap/profiles/<name>.yaml first, then /etc/agentwrap/profiles/<name>.yaml.
+extends:
+  - system:defaults
+  - rust
+  - node
+  - python
+  - go
+  - terraform
+  - playwright
+
+filesystem:
+  paths-add:
+    # Share sibling repos read-only for cross-repo context.
+    # Omit if sibling repos contain secrets (:workspace deny-secrets rules do not cover ~/git).
+    '~/git': read
+    # Public GNU Stow dotfiles repo read-only: covers stowed symlinks automatically while
+    # keeping host configs immutable. Omit (or mount per-package dirs) if ~/.dotfiles holds
+    # untracked/private secrets; do not launch writable agents inside ~/.dotfiles.
+    '~/.dotfiles': read
+    '~/.config/git/ignore': read
+
+environment:
+  # Move-on-duplicate ordering without repeating system dirs from system:defaults
+  path-prepend:
+    - ~/.cargo/bin
+    - ~/go/bin
+    - ~/.local/bin
+  path-append:
+    - ~/.npm-global/bin

@@ -1,0 +1,5 @@
+schema_version: 1
+description: No network access
+
+network:
+  mode: none
