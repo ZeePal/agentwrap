@@ -19,6 +19,7 @@ def run(ctx: TestContext) -> None:
     (ws / ".keep").write_text("real-keep\n", encoding="utf-8")
 
     _check_rootfs_and_carveouts(ctx, ws)
+    _check_home_launch_synthetic_ro(ctx)
     _check_bwrap_mount_hardening(ctx, ws)
     _check_git_and_symlink_guards(ctx, ws)
     _check_linked_worktree(ctx)
@@ -65,6 +66,40 @@ def _check_rootfs_and_carveouts(ctx: TestContext, ws: Path) -> None:
         ctx.rep.passed("deny-secrets hides existing *.env (0000) and reserves missing .env")
     else:
         ctx.rep.failed("deny-secrets mask/reserve failed", res.stderr)
+
+
+def _check_home_launch_synthetic_ro(ctx: TestContext) -> None:
+    """Launching in $HOME (with harness rules like -p codex) uses synthetic RO $HOME, never real $HOME."""
+    home_secret = ctx.home / ".aw-home-secret-probe"
+    codex_dir = ctx.home / ".codex"
+    created_codex = not codex_dir.exists()
+    home_secret.write_text("host-home-only\n", encoding="utf-8")
+    if created_codex:
+        codex_dir.mkdir(parents=True)
+    try:
+        script = (
+            "set -euo pipefail; "
+            '[[ "$PWD" == "$HOME" ]]; '
+            '! test -e "$HOME/.aw-home-secret-probe"; '
+            '! test -e "$HOME/.config/agentwrap"; '
+            '! touch "$HOME/ro_fail" 2>/dev/null; '
+            'touch "$HOME/.codex/.aw-probe" && rm "$HOME/.codex/.aw-probe"; '
+            "touch /tmp/aw-home-tmp-ok && rm /tmp/aw-home-tmp-ok"
+        )
+        res = run_aw(["--net", "none", "-p", "codex", "/bin/bash", "-c", script], ctx.home)
+        if res.returncode == 0:
+            ctx.rep.passed(
+                "launch in $HOME (-p codex) uses synthetic RO $HOME (no host ~ leak, ~/.codex + /tmp writable)"
+            )
+        else:
+            ctx.rep.failed("launch in $HOME with -p codex failed", res.stderr)
+    finally:
+        home_secret.unlink(missing_ok=True)
+        if created_codex:
+            try:
+                codex_dir.rmdir()
+            except OSError:
+                pass
 
 
 def _check_bwrap_mount_hardening(ctx: TestContext, ws: Path) -> None:

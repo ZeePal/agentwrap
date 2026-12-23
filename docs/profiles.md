@@ -39,6 +39,7 @@ Merge rules:
 
 ### `workspace`
 - `primary: git` (default) walks upward in pure Rust for `.git` (never executes `git` or trusts `.git/config`), falling back to `cwd`, and never resolves to `/` or `$HOME` ([src/workspace.rs](../src/workspace.rs)).
+- If `workspace.primary` resolves to `$HOME` or an ancestor covering `$HOME` (e.g. `/`, `/home`), no primary `:workspace` is mounted: `:workspace*` rules skip the omitted primary root and the sandbox starts in synthetic read-only `$HOME` (with only explicitly configured profile mounts and ephemeral `/tmp`).
 - `additional` roots inherit all `:workspace` path rules (including RO carveouts). All resolved roots must exist.
 
 ### `filesystem`

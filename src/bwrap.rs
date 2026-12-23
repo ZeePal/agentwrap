@@ -81,6 +81,7 @@ pub struct DryRunFormatRequest<'a> {
     pub command_args: &'a [String],
     pub already_in_netns: bool,
     pub canon_cwd: &'a Path,
+    pub primary_workspace_omitted: bool,
 }
 
 /// Inputs for launching `bwrap`.
@@ -370,6 +371,12 @@ pub fn format_dry_run_plan(req: &DryRunFormatRequest<'_>) -> String {
             out,
             "# Note: workspace.primary command '{name}' not executed in --dry-run; using cwd {}",
             req.canon_cwd.display()
+        );
+    }
+    if req.primary_workspace_omitted {
+        let _ = writeln!(
+            out,
+            "# Note: workspace.primary resolved to $HOME (or ancestor); omitting :workspace (using synthetic RO $HOME)"
         );
     }
 
@@ -898,6 +905,7 @@ mod tests {
             command_args: &["-p".to_string(), "hello world".to_string()],
             already_in_netns: false,
             canon_cwd: &ws,
+            primary_workspace_omitted: false,
         });
         assert!(rendered.contains(&format!(
             "{COMPILED_BWRAP_PATH} --args <MEMFD:agentwrap-bwrap-args> -- /usr/bin/pi -p 'hello world'"
@@ -932,6 +940,7 @@ mod tests {
             command_args: &[],
             already_in_netns: false,
             canon_cwd: &ws,
+            primary_workspace_omitted: false,
         });
         assert!(!rendered_with_run.contains("--tmpfs /run"));
         assert!(rendered_with_run.contains("--bind-fd <OPENAT2:/tmp/agentwrap/1000/session-x/run> /run"));
@@ -1001,6 +1010,7 @@ mod tests {
             command_args: &[],
             already_in_netns: false,
             canon_cwd: &ws,
+            primary_workspace_omitted: false,
         });
 
         let tmpfs_pos = rendered

@@ -28,7 +28,9 @@ use agentwrap::policy::{NetworkMode, Policy, WorkspacePrimary};
 use agentwrap::process::{
     disable_core_dumps, harden_process_dumpable, is_no_new_privs, reset_sigchld_default,
 };
-use agentwrap::workspace::{resolve_workspaces, ResolvedWorkspaces, WorkspaceRoot};
+use agentwrap::workspace::{
+    is_synthetic_home_workspace, resolve_workspaces, ResolvedWorkspaces, WorkspaceRoot,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -171,13 +173,24 @@ fn run_dry_run(args: PolicyArgs, command: Option<CommandInvocation>) -> Result<i
     // Never execute environment.commands or read secrets during --dry-run.
     let mut cmd_cache = CommandCache::default();
     let workspaces = match ctx.policy.workspace.primary {
-        WorkspacePrimary::Command(_) => ResolvedWorkspaces {
-            primary_root: ctx.canon_cwd.clone(),
-            roots: vec![WorkspaceRoot {
-                root: ctx.canon_cwd.clone(),
-                git_common_dir: None,
-            }],
-        },
+        WorkspacePrimary::Command(_) => {
+            let canon_home = std::fs::canonicalize(&ctx.host_home)
+                .unwrap_or_else(|_| ctx.host_home.clone());
+            if is_synthetic_home_workspace(&ctx.canon_cwd, &canon_home) {
+                ResolvedWorkspaces {
+                    primary_root: None,
+                    roots: Vec::new(),
+                }
+            } else {
+                ResolvedWorkspaces {
+                    primary_root: Some(ctx.canon_cwd.clone()),
+                    roots: vec![WorkspaceRoot {
+                        root: ctx.canon_cwd.clone(),
+                        git_common_dir: None,
+                    }],
+                }
+            }
+        }
         _ => resolve_workspaces(&ctx.policy, &ctx.canon_cwd, &ctx.host_home, &mut cmd_cache)?,
     };
     let mount_plan = build_mount_plan(&MountPlanRequest {
@@ -191,7 +204,7 @@ fn run_dry_run(args: PolicyArgs, command: Option<CommandInvocation>) -> Result<i
     let bwrap_plan = build_bwrap_plan(&ctx.policy, &mount_plan, &ctx.host_home, &ctx.canon_cwd);
     let env_plan = plan_dry_run_env(
         &ctx.policy,
-        &workspaces.primary_root,
+        workspaces.primary_root.as_deref(),
         &bwrap_plan.chdir_target,
         &ctx.host_home,
     )?;
@@ -211,6 +224,7 @@ fn run_dry_run(args: PolicyArgs, command: Option<CommandInvocation>) -> Result<i
             command_args: prog_args,
             already_in_netns,
             canon_cwd: &ctx.canon_cwd,
+            primary_workspace_omitted: workspaces.primary_root.is_none(),
         })
     );
     Ok(EXIT_OK)
@@ -227,7 +241,7 @@ fn run_phase1(
     let workspaces = resolve_workspaces(&ctx.policy, &ctx.canon_cwd, &ctx.host_home, &mut cmd_cache)?;
     let final_sandbox_env = resolve_sandbox_env(
         &ctx.policy,
-        &workspaces.primary_root,
+        workspaces.primary_root.as_deref(),
         &ctx.canon_cwd,
         &ctx.host_home,
         &mut cmd_cache,

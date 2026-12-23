@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::CommandCache;
 use crate::error::{Error, Result};
-use crate::paths::{expand_tilde, normalize_lexical};
+use crate::paths::{expand_tilde, is_path_covering, normalize_lexical};
 use crate::policy::{Policy, WorkspacePrimary};
 
 const MAX_GIT_POINTER_BYTES: usize = 4096;
@@ -29,11 +29,18 @@ pub struct WorkspaceRoot {
     pub git_common_dir: Option<PathBuf>,
 }
 
-/// All resolved workspace roots (primary first, deduplicated).
+/// All resolved workspace roots (primary first when present, deduplicated).
+/// `primary_root` is `None` when `workspace.primary` resolves to `$HOME` or an ancestor covering it
+/// (e.g. `/`, `/home`), leaving the sandbox in synthetic read-only `$HOME` with no `:workspace` mount.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkspaces {
-    pub primary_root: PathBuf,
+    pub primary_root: Option<PathBuf>,
     pub roots: Vec<WorkspaceRoot>,
+}
+
+/// Returns true when `path` equals `$HOME` or an ancestor covering `$HOME` (e.g. `/`, `/home`).
+pub fn is_synthetic_home_workspace(path: &Path, canon_home: &Path) -> bool {
+    is_path_covering(path, canon_home)
 }
 
 /// Resolves `workspace.primary` and `workspace.additional` on the host.
@@ -69,7 +76,12 @@ pub fn resolve_workspaces(
     };
 
     let mut roots = Vec::new();
-    push_unique_root(&mut roots, primary_path.clone())?;
+    let primary_root = if is_synthetic_home_workspace(&primary_path, &canon_home) {
+        None
+    } else {
+        push_unique_root(&mut roots, primary_path.clone())?;
+        Some(primary_path)
+    };
 
     for raw in &policy.workspace.additional {
         let expanded = expand_tilde(raw, host_home)?;
@@ -78,7 +90,7 @@ pub fn resolve_workspaces(
     }
 
     Ok(ResolvedWorkspaces {
-        primary_root: primary_path,
+        primary_root,
         roots,
     })
 }
@@ -472,5 +484,114 @@ mod tests {
         fs::create_dir_all(&evil2).unwrap();
         fs::write(evil2.join(".git"), format!("gitdir: {}\n", mod_git.display())).unwrap();
         assert!(resolve_git_common_dir(&evil2).is_err());
+    }
+
+    #[test]
+    fn primary_resolving_to_home_or_ancestor_omits_primary_workspace() {
+        use std::collections::BTreeMap;
+        use crate::policy::{
+            EnvironmentConfig, FilesystemConfig, GlobScanConfig, NetworkConfig, NetworkMode,
+            WorkspaceConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let extra = tmp.path().join("extra");
+        let sub = home.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        // Even with a stray .git in $HOME, launching in $HOME must not mount $HOME.
+        fs::create_dir_all(home.join(".git")).unwrap();
+
+        let make_policy = |primary: WorkspacePrimary, additional: Vec<String>| Policy {
+            workspace: WorkspaceConfig {
+                primary,
+                additional,
+            },
+            filesystem: FilesystemConfig {
+                glob_scan: GlobScanConfig::default(),
+                paths: BTreeMap::new(),
+            },
+            network: NetworkConfig {
+                mode: NetworkMode::None,
+            },
+            environment: EnvironmentConfig {
+                path: vec![],
+                env_files: vec![],
+                variables: BTreeMap::new(),
+                commands: BTreeMap::new(),
+            },
+            protected_config_dirs: vec![],
+        };
+
+        let mut cache = CommandCache::default();
+        // Launch in $HOME (git and cwd modes) -> no primary workspace.
+        let at_home =
+            resolve_workspaces(&make_policy(WorkspacePrimary::Git, vec![]), &home, &home, &mut cache)
+                .unwrap();
+        assert_eq!(at_home.primary_root, None);
+        assert!(at_home.roots.is_empty());
+
+        let at_home_cwd =
+            resolve_workspaces(&make_policy(WorkspacePrimary::Cwd, vec![]), &home, &home, &mut cache)
+                .unwrap();
+        assert_eq!(at_home_cwd.primary_root, None);
+        assert!(at_home_cwd.roots.is_empty());
+
+        // Ancestor covering $HOME (parent of $HOME and `/`) -> no primary workspace.
+        let at_parent = resolve_workspaces(
+            &make_policy(WorkspacePrimary::Git, vec![]),
+            tmp.path(),
+            &home,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(at_parent.primary_root, None);
+        assert!(at_parent.roots.is_empty());
+
+        let at_root = resolve_workspaces(
+            &make_policy(WorkspacePrimary::Git, vec![]),
+            Path::new("/"),
+            &home,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(at_root.primary_root, None);
+        assert!(at_root.roots.is_empty());
+
+        // Launching in $HOME with workspace.additional keeps the additional root.
+        let with_additional = resolve_workspaces(
+            &make_policy(WorkspacePrimary::Git, vec![extra.display().to_string()]),
+            &home,
+            &home,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(with_additional.primary_root, None);
+        assert_eq!(
+            with_additional.roots,
+            vec![WorkspaceRoot {
+                root: fs::canonicalize(&extra).unwrap(),
+                git_common_dir: None,
+            }]
+        );
+
+        // Normal subdir of $HOME and unrelated /tmp dir still mount normally.
+        let at_sub =
+            resolve_workspaces(&make_policy(WorkspacePrimary::Git, vec![]), &sub, &home, &mut cache)
+                .unwrap();
+        assert_eq!(at_sub.primary_root, Some(fs::canonicalize(&sub).unwrap()));
+        assert_eq!(at_sub.roots.len(), 1);
+
+        let at_extra = resolve_workspaces(
+            &make_policy(WorkspacePrimary::Git, vec![]),
+            &extra,
+            &home,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(at_extra.primary_root, Some(fs::canonicalize(&extra).unwrap()));
+        assert_eq!(at_extra.roots.len(), 1);
     }
 }

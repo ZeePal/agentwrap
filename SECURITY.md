@@ -31,7 +31,7 @@ Start high-level and drill down as needed:
 
 ## Supported Versions
 
-v3 is in pre-release (`3.0.0-alpha.1`). Security fixes apply to the latest commit on the default branch.
+v3 is in pre-release (alpha). Security fixes apply to the latest commit on the default branch.
 
 ## Reporting a Vulnerability
 

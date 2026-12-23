@@ -7,8 +7,8 @@
 | Version | Dates | Home | First Version | Last Version | Status |
 | --- | --- | --- | --- | --- | --- |
 | **v1** | 2026-03-03 to 2026-03-30 | [`ZeePal/.dotfiles`](https://github.com/ZeePal/.dotfiles) | [`6756345`](https://github.com/ZeePal/.dotfiles/commit/6756345ccb90b4388ab2548d9430c870f578e850) | [`ff563ca`](https://github.com/ZeePal/.dotfiles/commit/ff563ca107cd490a437e4cdc606c7b8890eddc90) | Retired ([`b9d8c73`](https://github.com/ZeePal/.dotfiles/commit/b9d8c731900a198929595dfc106573be608c9639)) |
-| **v2** | 2026-03-30 to present | [`ZeePal/workstation-kubuntu`](https://github.com/ZeePal/workstation-kubuntu/tree/main/roles/agentwrap) | [`81a2586`](https://github.com/ZeePal/workstation-kubuntu/commit/81a2586bc7010a83c2048bc96d582e12f2c58b24) | [`main`](https://github.com/ZeePal/workstation-kubuntu/tree/main/roles/agentwrap) | Live (until v3 replaces it) |
-| **v3** | 2026-12-16 to present | `ZeePal/agentwrap` (this repo) | TBD | TBD | In development |
+| **v2** | 2026-03-30 to 2026-12-23 | [`ZeePal/workstation-kubuntu`](https://github.com/ZeePal/workstation-kubuntu/tree/main/roles/agentwrap) | [`81a2586`](https://github.com/ZeePal/workstation-kubuntu/commit/81a2586bc7010a83c2048bc96d582e12f2c58b24) | [`b1ca41d`](https://github.com/ZeePal/workstation-kubuntu/commit/b1ca41de6dac8fd2d35f6708b5ed6cd0559a9a9d) | Retired ([`08c9e82`](https://github.com/ZeePal/workstation-kubuntu/commit/08c9e82fc43236eef2e66fc43dabf709261d50a9)) |
+| **v3** | 2026-12-23 to present | `ZeePal/agentwrap` (this repo) | [`50c996c`](https://github.com/ZeePal/agentwrap/commit/50c996c05b8b9f35ee4c38cf6ca84fbb378eefb0) | [`main`](https://github.com/ZeePal/agentwrap) | Live (alpha) |
 
 ---
 
@@ -31,7 +31,8 @@ Because it ran purely as an unprivileged user script, it had no network isolatio
 
 - **First commit:** [`81a2586`](https://github.com/ZeePal/workstation-kubuntu/commit/81a2586bc7010a83c2048bc96d582e12f2c58b24) (2026-03-30, `adding agentwrap v2`)
 - **v2.1 milestone:** [`4552b90`](https://github.com/ZeePal/workstation-kubuntu/commit/4552b90d0cbd77a7d115daa5831b5abff18046be) (2026-03-31, `agentwrap v2.1 with seccomp + general lockdowns`)
-- **Current live tree:** [`roles/agentwrap`](https://github.com/ZeePal/workstation-kubuntu/tree/main/roles/agentwrap) (still active in `workstation-kubuntu` while v3 is being built)
+- **Last v2 commit:** [`b1ca41d`](https://github.com/ZeePal/workstation-kubuntu/commit/b1ca41de6dac8fd2d35f6708b5ed6cd0559a9a9d) (2026-12-19, `antigravity/agentwrap - install agy to /usr/local/bin with AppArmor userns and simplify seccomp`)
+- **Retired in:** [`08c9e82`](https://github.com/ZeePal/workstation-kubuntu/commit/08c9e82fc43236eef2e66fc43dabf709261d50a9) (2026-12-23, `agentwrap - migrate to rust build and remove v2 scripts`)
 
 ### What it was & why it evolved
 

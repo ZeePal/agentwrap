@@ -971,7 +971,7 @@ mod tests {
         };
 
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws.clone(), git_common_dir: Some(ws.join(".git")) }],
         };
 
@@ -1005,7 +1005,7 @@ mod tests {
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
 
         let workspaces = ResolvedWorkspaces {
-            primary_root: wt.clone(),
+            primary_root: Some(wt.clone()),
             roots: vec![WorkspaceRoot { root: wt.clone(), git_common_dir: Some(main_git.clone()) }],
         };
 
@@ -1079,7 +1079,7 @@ mod tests {
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws, git_common_dir: None }],
         };
         let plan = build_mount_plan(&MountPlanRequest {
@@ -1171,7 +1171,7 @@ mod tests {
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
         let workspaces = ResolvedWorkspaces {
-            primary_root: PathBuf::from("/run"),
+            primary_root: Some(PathBuf::from("/run")),
             roots: vec![WorkspaceRoot { root: PathBuf::from("/run"), git_common_dir: None }],
         };
         assert!(build_mount_plan(&MountPlanRequest {
@@ -1216,7 +1216,7 @@ mod tests {
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws.clone(), git_common_dir: None }],
         };
 
@@ -1272,7 +1272,7 @@ mod tests {
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws.clone(), git_common_dir: None }],
         };
 
@@ -1316,7 +1316,7 @@ mod tests {
         symlink(standalone.join("current/bin/codex"), local_bin.join("codex")).unwrap();
 
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws, git_common_dir: None }],
         };
 
@@ -1402,7 +1402,7 @@ mod tests {
         symlink(&shared, home.join(".gemini")).unwrap();
 
         let workspaces = ResolvedWorkspaces {
-            primary_root: ws.clone(),
+            primary_root: Some(ws.clone()),
             roots: vec![WorkspaceRoot { root: ws, git_common_dir: None }],
         };
 
@@ -1458,5 +1458,88 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("does not exist on host"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn omitted_primary_workspace_allows_home_launch_with_harness_rules_and_no_home_bind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let codex_dir = home.join(".codex");
+        let cfg_dir = home.join(".config/agentwrap");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(home.join(".ssh_secret"), "secret").unwrap();
+
+        // Mirrors defaults.yaml + codex.yaml: would previously fail on ~/.config/agentwrap
+        // write-protection and :workspace/.codex (read) vs ~/.codex (write) conflict.
+        let mut paths = BTreeMap::new();
+        paths.insert(
+            "/tmp".to_string(),
+            PathRule::normalized(
+                "/tmp",
+                PathMode::Ephemeral,
+                PathRuleInput {
+                    mount_name: Some("tmp".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        paths.insert(":workspace".to_string(), rule(":workspace", PathMode::Write));
+        paths.insert(
+            ":workspace/.codex".to_string(),
+            PathRule::normalized(
+                ":workspace/.codex",
+                PathMode::Read,
+                PathRuleInput {
+                    if_missing: Some(IfMissing::Reserve),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        paths.insert("~/.codex".to_string(), rule("~/.codex", PathMode::Write));
+
+        let policy = Policy {
+            workspace: WorkspaceConfig {
+                primary: WorkspacePrimary::Git,
+                additional: vec![],
+            },
+            filesystem: FilesystemConfig {
+                glob_scan: crate::policy::GlobScanConfig::default(),
+                paths,
+            },
+            network: NetworkConfig {
+                mode: NetworkMode::None,
+            },
+            environment: EnvironmentConfig {
+                path: vec![],
+                env_files: vec![],
+                variables: BTreeMap::new(),
+                commands: BTreeMap::new(),
+            },
+            protected_config_dirs: vec![cfg_dir],
+        };
+        let workspaces = ResolvedWorkspaces {
+            primary_root: None,
+            roots: vec![],
+        };
+
+        let plan = build_mount_plan(&MountPlanRequest {
+            policy: &policy,
+            workspaces: &workspaces,
+            host_home: &home,
+            xdg_cache_home: None,
+            uid: Uid::current(),
+            mode: PlanMode::DryRun,
+        })
+        .unwrap();
+
+        assert!(!plan.mounts.iter().any(|m| m.dest() == home));
+        assert!(plan.mounts.iter().any(|m| matches!(m, MountOp::BindRw { dest, .. } if dest == &codex_dir)));
+        assert!(plan.mounts.iter().any(|m| matches!(m, MountOp::BindRw { dest, .. } if dest == Path::new("/tmp"))));
+
+        let bwrap = crate::bwrap::build_bwrap_plan(&policy, &plan, &home, &home);
+        assert_eq!(bwrap.chdir_target, home);
     }
 }

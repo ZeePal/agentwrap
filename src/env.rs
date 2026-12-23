@@ -109,13 +109,20 @@ pub struct DryRunEnvPlan {
 /// Plans sandbox `envp` for `--dry-run`, redacting host passthroughs and never running commands or reading secret files.
 pub fn plan_dry_run_env(
     policy: &Policy,
-    primary_workspace: &Path,
+    primary_workspace: Option<&Path>,
     chdir_target: &Path,
     host_home: &Path,
 ) -> Result<DryRunEnvPlan> {
     let mut env_files = Vec::with_capacity(policy.environment.env_files.len());
     for raw_file in &policy.environment.env_files {
-        env_files.push(resolve_env_file_path(raw_file, primary_workspace, host_home)?);
+        let resolved = resolve_env_file_path(raw_file, primary_workspace, host_home)?.ok_or_else(
+            || {
+                Error::runtime(format!(
+                    "env_file '{raw_file}' requires a workspace, but no primary workspace is mounted"
+                ))
+            },
+        )?;
+        env_files.push(resolved);
     }
 
     let mut entries = BTreeMap::new();
@@ -151,7 +158,16 @@ pub fn plan_dry_run_env(
                 entries.insert(var_name.clone(), resolved);
             }
             EnvVarSpec::File { path, required, .. } => {
-                let resolved = resolve_env_file_path(path, primary_workspace, host_home)?;
+                let Some(resolved) = resolve_env_file_path(path, primary_workspace, host_home)?
+                else {
+                    if *required {
+                        entries.insert(
+                            var_name.clone(),
+                            format!("<FILE:{path}:NO_WORKSPACE_REQUIRED>"),
+                        );
+                    }
+                    continue;
+                };
                 match std::fs::symlink_metadata(&resolved) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         if *required {
@@ -200,7 +216,7 @@ pub fn plan_dry_run_env(
 /// Resolves `env_files`, `variables`, `PATH`, `PWD`, and `AGENTWRAP_SANDBOX=true` on the host.
 pub fn resolve_sandbox_env(
     policy: &Policy,
-    primary_workspace: &Path,
+    primary_workspace: Option<&Path>,
     canon_cwd: &Path,
     host_home: &Path,
     cmd_cache: &mut CommandCache,
@@ -208,7 +224,13 @@ pub fn resolve_sandbox_env(
     let mut env_map = BTreeMap::new();
 
     for raw_file in &policy.environment.env_files {
-        let path = resolve_env_file_path(raw_file, primary_workspace, host_home)?;
+        let path = resolve_env_file_path(raw_file, primary_workspace, host_home)?.ok_or_else(
+            || {
+                Error::runtime(format!(
+                    "env_file '{raw_file}' requires a workspace, but no primary workspace is mounted"
+                ))
+            },
+        )?;
         let mut content = read_host_secret_file(&path)?;
         let res = parse_env_file_into(&content, &path.display().to_string(), &mut env_map);
         content.zeroize();
@@ -246,7 +268,15 @@ pub fn resolve_sandbox_env(
                 trim,
                 required,
             } => {
-                let resolved = resolve_env_file_path(path, primary_workspace, host_home)?;
+                let Some(resolved) = resolve_env_file_path(path, primary_workspace, host_home)?
+                else {
+                    if *required {
+                        return Err(Error::runtime(format!(
+                            "variable '{var_name}': required secret file '{path}' requires a workspace, but no primary workspace is mounted"
+                        )));
+                    }
+                    continue;
+                };
                 match std::fs::symlink_metadata(&resolved) {
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -310,15 +340,25 @@ pub fn resolve_sandbox_env(
     Ok(env_map)
 }
 
-fn resolve_env_file_path(raw: &str, primary_workspace: &Path, host_home: &Path) -> Result<PathBuf> {
+fn resolve_env_file_path(
+    raw: &str,
+    primary_workspace: Option<&Path>,
+    host_home: &Path,
+) -> Result<Option<PathBuf>> {
     let path = if raw == ":workspace" {
-        primary_workspace.to_path_buf()
+        let Some(ws) = primary_workspace else {
+            return Ok(None);
+        };
+        ws.to_path_buf()
     } else if let Some(rest) = raw.strip_prefix(":workspace/") {
-        primary_workspace.join(rest)
+        let Some(ws) = primary_workspace else {
+            return Ok(None);
+        };
+        ws.join(rest)
     } else {
         expand_tilde(raw, host_home)?
     };
-    normalize_lexical(&path)
+    normalize_lexical(&path).map(Some)
 }
 
 /// Reads a host secret/env file with `O_NOFOLLOW` and `64 KiB` cap, failing closed on any symlink component.
@@ -669,7 +709,7 @@ mod tests {
 
         let pol = test_policy(commands, vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, tmp.path(), tmp.path(), tmp.path(), &mut cache).unwrap();
+        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), &mut cache).unwrap();
         assert_eq!(env.get("A").map(String::as_str), Some("1"));
         assert_eq!(env.get("B").map(String::as_str), Some("2"));
         assert_eq!(env.get("AGENTWRAP_SANDBOX").map(String::as_str), Some("true"));
@@ -696,7 +736,7 @@ mod tests {
         );
         let pol = test_policy(BTreeMap::new(), vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, home, home, home, &mut cache).unwrap();
+        let env = resolve_sandbox_env(&pol, Some(home), home, home, &mut cache).unwrap();
         assert_eq!(env.get("LITERAL").map(String::as_str), Some("~/.terraform.d/plugin-cache"));
         assert_eq!(
             env.get("EXPANDED").map(String::as_str),
@@ -765,7 +805,7 @@ mod tests {
         let mut pol = test_policy(BTreeMap::new(), vars);
         pol.environment.env_files = vec![":workspace/.env".to_string()];
 
-        let plan = plan_dry_run_env(&pol, tmp.path(), tmp.path(), tmp.path()).unwrap();
+        let plan = plan_dry_run_env(&pol, Some(tmp.path()), tmp.path(), tmp.path()).unwrap();
         if std::env::var_os("HOME").is_some() {
             assert_eq!(plan.entries.get("HOME").map(String::as_str), Some("<PASSTHROUGH>"));
         }
@@ -819,7 +859,7 @@ mod tests {
 
         let pol = test_policy(BTreeMap::new(), vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, tmp.path(), tmp.path(), tmp.path(), &mut cache).unwrap();
+        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), &mut cache).unwrap();
         assert_eq!(env.get("TRIMMED").map(String::as_str), Some("my-secret"));
         assert_eq!(env.get("RAW").map(String::as_str), Some("  \tmy-secret\r\n  "));
     }
@@ -834,6 +874,63 @@ mod tests {
         };
         let out = execute_command_spec("env_inherit_test", &spec).unwrap();
         assert_eq!(out, env!("CARGO_PKG_NAME"));
+    }
+
+    #[test]
+    fn env_resolution_without_primary_workspace_handles_workspace_file_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::write(home.join("home_secret"), "from-home\n").unwrap();
+        // Stray file in $HOME must never be read via :workspace/secret when primary_workspace is None.
+        std::fs::write(home.join("secret"), "must-not-read\n").unwrap();
+
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "FROM_HOME".to_string(),
+            EnvVarSpec::File {
+                path: "~/home_secret".to_string(),
+                trim: true,
+                required: true,
+            },
+        );
+        vars.insert(
+            "OPT_WS".to_string(),
+            EnvVarSpec::File {
+                path: ":workspace/secret".to_string(),
+                trim: true,
+                required: false,
+            },
+        );
+
+        let pol = test_policy(BTreeMap::new(), vars);
+        let mut cache = CommandCache::default();
+        let env = resolve_sandbox_env(&pol, None, home, home, &mut cache).unwrap();
+        assert_eq!(env.get("FROM_HOME").map(String::as_str), Some("from-home"));
+        assert!(!env.contains_key("OPT_WS"));
+
+        // Required :workspace file fails closed when no primary workspace is mounted.
+        let mut req_pol = pol.clone();
+        req_pol.environment.variables.insert(
+            "REQ_WS".to_string(),
+            EnvVarSpec::File {
+                path: ":workspace/secret".to_string(),
+                trim: true,
+                required: true,
+            },
+        );
+        assert!(resolve_sandbox_env(&req_pol, None, home, home, &mut cache).is_err());
+
+        let dry = plan_dry_run_env(&req_pol, None, home, home).unwrap();
+        assert_eq!(
+            dry.entries.get("REQ_WS").map(String::as_str),
+            Some("<FILE::workspace/secret:NO_WORKSPACE_REQUIRED>")
+        );
+
+        // :workspace env_file fails closed when no primary workspace is mounted.
+        let mut env_file_pol = pol;
+        env_file_pol.environment.env_files = vec![":workspace/.env".to_string()];
+        assert!(resolve_sandbox_env(&env_file_pol, None, home, home, &mut cache).is_err());
+        assert!(plan_dry_run_env(&env_file_pol, None, home, home).is_err());
     }
 
     #[test]
