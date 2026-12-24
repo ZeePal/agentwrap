@@ -247,6 +247,14 @@ def _check_git_and_symlink_guards(ctx: TestContext, ws: Path) -> None:
         ctx.rep.failed("missing optional child under valid dir symlink failed", res_opt.stderr)
 
 
+def _host_cache_base(home: Path) -> Path:
+    """Mirrors Rust `resolve_user_cache_base`: host `XDG_CACHE_HOME` if absolute, else `~/.cache`."""
+    raw = os.environ.get("XDG_CACHE_HOME", "")
+    if raw.startswith("/"):
+        return Path(raw)
+    return home / ".cache"
+
+
 def _check_tmp_and_cache_mounts(ctx: TestContext, ws: Path) -> None:
     tmp_parent = Path(f"/tmp/agentwrap/{os.getuid()}")
     before = set(tmp_parent.glob("session-*")) if tmp_parent.is_dir() else set()
@@ -269,17 +277,19 @@ def _check_tmp_and_cache_mounts(ctx: TestContext, ws: Path) -> None:
     else:
         ctx.rep.failed("broad host bind on /run was not rejected")
 
+    cache_base = _host_cache_base(ctx.home)
+    go_args = ["-p", "system:defaults", "-p", "system:go", "--no-env-profiles", "--net", "none"]
     res1 = run_aw(
-        ["--net", "none", "-p", "go", "/bin/bash", "-c", "echo cached > /var/cache/agentwrap/go-build/probe.txt"],
+        [*go_args, "/bin/bash", "-c", "echo cached > /var/cache/agentwrap/go-build/probe.txt"],
         ws,
     )
     read_cmd = '[[ "$(cat /var/cache/agentwrap/go-build/probe.txt)" == "cached" ]]'
-    res2 = run_aw(["--net", "none", "-p", "go", "/bin/bash", "-c", read_cmd], ws)
-    probe_host = ctx.home / ".cache" / "agentwrap" / "go-build" / "probe.txt"
+    res2 = run_aw([*go_args, "/bin/bash", "-c", read_cmd], ws)
+    probe_host = cache_base / "agentwrap" / "go-build" / "probe.txt"
     probe_ok = probe_host.is_file()
     probe_host.unlink(missing_ok=True)
     if res1.returncode == 0 and res2.returncode == 0 and probe_ok:
-        ctx.rep.passed("mode: cache mount backs /var/cache/agentwrap/<name> via ~/.cache/agentwrap/<name>")
+        ctx.rep.passed("mode: cache mount backs /var/cache/agentwrap/<name> via host cache dir")
     else:
         ctx.rep.failed("mode: cache mount check failed", (res1.stderr + "\n" + res2.stderr).strip())
 
@@ -289,14 +299,19 @@ def _check_tmp_and_cache_mounts(ctx: TestContext, ws: Path) -> None:
         'echo ok > "$HOME/.cache/.aw-xdg-probe"; '
         'echo ok > "$HOME/.local/state/.aw-xdg-probe"'
     )
-    res_xdg = run_aw(["--net", "none", "/bin/bash", "-c", xdg_script], ws)
-    xdg_cache_probe = ctx.home / ".cache" / "agentwrap" / "xdg-cache" / ".aw-xdg-probe"
-    xdg_state_probe = ctx.home / ".cache" / "agentwrap" / "xdg-state" / ".aw-xdg-probe"
+    res_xdg = run_aw(
+        ["-p", "system:defaults", "--no-env-profiles", "--net", "none", "/bin/bash", "-c", xdg_script],
+        ws,
+    )
+    xdg_cache_probe = cache_base / "agentwrap" / "xdg-cache" / ".aw-xdg-probe"
+    xdg_state_probe = cache_base / "agentwrap" / "xdg-state" / ".aw-xdg-probe"
     xdg_ok = res_xdg.returncode == 0 and xdg_cache_probe.is_file() and xdg_state_probe.is_file()
     xdg_cache_probe.unlink(missing_ok=True)
     xdg_state_probe.unlink(missing_ok=True)
     if xdg_ok:
-        ctx.rep.passed("~/.cache and ~/.local/state backed by isolated cache mounts (XDG_* unset)")
+        ctx.rep.passed(
+            "system:defaults backs ~/.cache and ~/.local/state via isolated cache mounts (XDG_* unset)"
+        )
     else:
         ctx.rep.failed("~/.cache / ~/.local/state isolated cache mount check failed", res_xdg.stderr)
 

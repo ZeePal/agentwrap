@@ -46,6 +46,11 @@ filesystem:
       mode: write
       if_missing: skip         # Optional: skip (default) | error  (reserve/kind forbidden)
 
+    # dev (exact sub-paths under /dev/ excluding /dev/shm; emits bwrap --dev-bind)
+    "/dev/net/tun":            # Shorthand: dev  (= if_missing: skip; forbidden with network.mode: host)
+      mode: dev
+      if_missing: skip         # Optional: skip (default) | error  (reserve/kind/globs/symlinks forbidden)
+
     # deny (exact or glob)
     ":workspace/.env":         # Shorthand: deny  (= if_missing: reserve, kind: dir; globs: skip)
       mode: deny

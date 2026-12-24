@@ -189,6 +189,13 @@ fn format_path_rule_compact(key: &str, rule: &PathRule) -> String {
             missing: WriteMissing::Error,
         } => "{ mode: write, if_missing: error }".to_string(),
 
+        PathRule::Dev {
+            missing: WriteMissing::Skip,
+        } => "dev".to_string(),
+        PathRule::Dev {
+            missing: WriteMissing::Error,
+        } => "{ mode: dev, if_missing: error }".to_string(),
+
         PathRule::Deny {
             missing: MissingPolicy::Reserve(EntryKind::Dir),
         } => "deny".to_string(),
@@ -233,6 +240,13 @@ fn format_path_rule_full(rule: &PathRule) -> String {
         PathRule::Write {
             missing: WriteMissing::Error,
         } => "{ mode: write, if_missing: error }".to_string(),
+
+        PathRule::Dev {
+            missing: WriteMissing::Skip,
+        } => "{ mode: dev, if_missing: skip }".to_string(),
+        PathRule::Dev {
+            missing: WriteMissing::Error,
+        } => "{ mode: dev, if_missing: error }".to_string(),
 
         PathRule::Deny {
             missing: MissingPolicy::Skip,
@@ -652,6 +666,8 @@ mod tests {
         paths.insert("/l".to_string(), PathRule::Tmpfs { size: TmpfsSize::Unlimited });
         paths.insert("/m".to_string(), PathRule::Ephemeral { name: MountName::parse("tmp").unwrap() });
         paths.insert("/n".to_string(), PathRule::Cache { name: MountName::parse("cargo").unwrap() });
+        paths.insert("/dev/kvm".to_string(), PathRule::Dev { missing: WriteMissing::Skip });
+        paths.insert("/dev/dri".to_string(), PathRule::Dev { missing: WriteMissing::Error });
 
         let mut vars = BTreeMap::new();
         vars.insert("V_PASS".to_string(), EnvVarSpec::Pass { required: false });

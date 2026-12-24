@@ -5,6 +5,7 @@ pub mod symlink;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use nix::unistd::Uid;
@@ -39,6 +40,7 @@ pub const MAX_PINNED_FDS: usize = 256;
 pub enum MountOp {
     BindRw { source: PathBuf, dest: PathBuf },
     BindRo { source: PathBuf, dest: PathBuf },
+    BindDev { source: PathBuf, dest: PathBuf },
     DenyFile { dest: PathBuf },
     EmptyFileRo { dest: PathBuf },
     DenyDir { dest: PathBuf, traverse_only: bool },
@@ -51,6 +53,7 @@ impl MountOp {
         match self {
             Self::BindRw { dest, .. }
             | Self::BindRo { dest, .. }
+            | Self::BindDev { dest, .. }
             | Self::DenyFile { dest }
             | Self::EmptyFileRo { dest }
             | Self::DenyDir { dest, .. }
@@ -753,6 +756,34 @@ fn resolve_exact_mount(
                 dest: path.to_path_buf(),
             }));
         }
+        PathRule::Dev { missing } => {
+            return match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    let ft = meta.file_type();
+                    if !(ft.is_char_device() || ft.is_block_device() || ft.is_dir()) {
+                        return Err(Error::runtime(format!(
+                            "mode 'dev' target '{}' must be a device node or directory under /dev",
+                            path.display()
+                        )));
+                    }
+                    Ok(Some(MountOp::BindDev {
+                        source: path.to_path_buf(),
+                        dest: path.to_path_buf(),
+                    }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match missing {
+                    WriteMissing::Skip => Ok(None),
+                    WriteMissing::Error => Err(Error::runtime(format!(
+                        "required device path '{}' does not exist on host (if_missing: error)",
+                        path.display()
+                    ))),
+                },
+                Err(e) => Err(Error::runtime(format!(
+                    "cannot stat device path '{}': {e}",
+                    path.display()
+                ))),
+            };
+        }
         PathRule::Read { .. } | PathRule::Write { .. } | PathRule::Deny { .. } => {}
     }
 
@@ -796,7 +827,10 @@ fn resolve_exact_mount(
                 PathRule::Deny { .. } => MountOp::DenyFile {
                     dest: path.to_path_buf(),
                 },
-                PathRule::Tmpfs { .. } | PathRule::Ephemeral { .. } | PathRule::Cache { .. } => {
+                PathRule::Tmpfs { .. }
+                | PathRule::Ephemeral { .. }
+                | PathRule::Cache { .. }
+                | PathRule::Dev { .. } => {
                     unreachable!("handled above")
                 }
             };
@@ -826,7 +860,10 @@ fn resolve_exact_mount(
                 ctx.writable_roots,
                 &mut ctx.guards,
             ),
-            PathRule::Tmpfs { .. } | PathRule::Ephemeral { .. } | PathRule::Cache { .. } => {
+            PathRule::Tmpfs { .. }
+            | PathRule::Ephemeral { .. }
+            | PathRule::Cache { .. }
+            | PathRule::Dev { .. } => {
                 unreachable!("handled above")
             }
         },
@@ -1541,5 +1578,106 @@ mod tests {
 
         let bwrap = crate::bwrap::build_bwrap_plan(&policy, &plan, &home, &home);
         assert_eq!(bwrap.chdir_target, home);
+    }
+
+    #[test]
+    fn dev_mode_mounts_real_device_skips_missing_and_rejects_required_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let workspaces = ResolvedWorkspaces {
+            primary_root: None,
+            roots: vec![],
+        };
+
+        let make_policy = |paths: BTreeMap<String, PathRule>| Policy {
+            workspace: WorkspaceConfig {
+                primary: WorkspacePrimary::Git,
+                additional: vec![],
+            },
+            filesystem: FilesystemConfig {
+                glob_scan: crate::policy::GlobScanConfig::default(),
+                paths,
+            },
+            network: NetworkConfig {
+                mode: NetworkMode::None,
+            },
+            environment: EnvironmentConfig {
+                path: vec![],
+                env_files: vec![],
+                variables: BTreeMap::new(),
+                commands: BTreeMap::new(),
+            },
+            protected_config_dirs: vec![],
+        };
+
+        let mut paths = BTreeMap::new();
+        paths.insert("/dev/null".to_string(), rule("/dev/null", PathMode::Dev));
+        paths.insert(
+            "/dev/agentwrap-nonexistent-dev".to_string(),
+            rule("/dev/agentwrap-nonexistent-dev", PathMode::Dev),
+        );
+        let policy = make_policy(paths);
+        let plan = build_mount_plan(&MountPlanRequest {
+            policy: &policy,
+            workspaces: &workspaces,
+            host_home: &home,
+            xdg_cache_home: None,
+            uid: Uid::current(),
+            mode: PlanMode::DryRun,
+        })
+        .unwrap();
+        assert!(plan.mounts.iter().any(|m| matches!(
+            m,
+            MountOp::BindDev { source, dest }
+                if source == Path::new("/dev/null") && dest == Path::new("/dev/null")
+        )));
+        assert!(!plan
+            .mounts
+            .iter()
+            .any(|m| m.dest() == Path::new("/dev/agentwrap-nonexistent-dev")));
+
+        let mut req_paths = BTreeMap::new();
+        req_paths.insert(
+            "/dev/agentwrap-nonexistent-dev".to_string(),
+            PathRule::normalized(
+                "/dev/agentwrap-nonexistent-dev",
+                PathMode::Dev,
+                PathRuleInput {
+                    if_missing: Some(IfMissing::Error),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let req_policy = make_policy(req_paths);
+        assert!(build_mount_plan(&MountPlanRequest {
+            policy: &req_policy,
+            workspaces: &workspaces,
+            host_home: &home,
+            xdg_cache_home: None,
+            uid: Uid::current(),
+            mode: PlanMode::DryRun,
+        })
+        .is_err());
+
+        // Symlink inside /dev (e.g. /dev/stdin -> /proc/self/fd/0) must fail closed for mode: dev.
+        if fs::symlink_metadata("/dev/stdin")
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let mut sym_paths = BTreeMap::new();
+            sym_paths.insert("/dev/stdin".to_string(), rule("/dev/stdin", PathMode::Dev));
+            let sym_policy = make_policy(sym_paths);
+            assert!(build_mount_plan(&MountPlanRequest {
+                policy: &sym_policy,
+                workspaces: &workspaces,
+                host_home: &home,
+                xdg_cache_home: None,
+                uid: Uid::current(),
+                mode: PlanMode::DryRun,
+            })
+            .is_err());
+        }
     }
 }

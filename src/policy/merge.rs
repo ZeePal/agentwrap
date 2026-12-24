@@ -5,7 +5,7 @@ use globset::Glob;
 
 use crate::cli::{AdhocOverride, AdhocPathMode, PolicyArgs};
 use crate::error::{Error, Result};
-use crate::paths::normalize_lexical;
+use crate::paths::{is_path_covering, normalize_lexical};
 use crate::policy::yaml::{ListOp, MapOp, PathListOp, RawPolicyFile};
 use crate::policy::{
     is_glob_pattern, is_reserved_env_name, is_valid_path_key, validate_path_target,
@@ -268,6 +268,16 @@ pub fn validate_merged_policy(policy: &Policy) -> Result<()> {
                     return Err(Error::usage(format!(
                         "duplicate mount name '{name}' for {mode_str} paths '{prev_key}' and '{key}'"
                     )));
+                }
+            }
+            PathRule::Dev { .. } => {
+                if policy.network.mode == NetworkMode::Host {
+                    let norm = normalize_lexical(Path::new(key))?;
+                    if is_path_covering(&norm, Path::new("/dev/net/tun")) {
+                        return Err(Error::usage(format!(
+                            "policy violation: path '{key}' (mode: dev) exposes /dev/net/tun, which is forbidden with network.mode=host (use network.mode=isolated/none, or override with -d /dev/net/tun)"
+                        )));
+                    }
                 }
             }
             PathRule::Read { .. } | PathRule::Write { .. } | PathRule::Deny { .. } => {}
@@ -1003,6 +1013,19 @@ filesystem:
             },
         ))
         .is_ok());
+
+        // Failsafe guard: exposing /dev/net/tun (directly or via /dev/net) is forbidden with network.mode=host.
+        let make_dev_net_policy = |path: &str, net: NetworkMode| {
+            let mut p = make_policy(path, PathRule::Dev { missing: WriteMissing::Skip });
+            p.network.mode = net;
+            p
+        };
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/net/tun", NetworkMode::Host)).is_err());
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/net/./tun", NetworkMode::Host)).is_err());
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/net", NetworkMode::Host)).is_err());
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/net/tun", NetworkMode::Isolated)).is_ok());
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/net/tun", NetworkMode::None)).is_ok());
+        assert!(validate_merged_policy(&make_dev_net_policy("/dev/dri", NetworkMode::Host)).is_ok());
     }
 
     #[test]

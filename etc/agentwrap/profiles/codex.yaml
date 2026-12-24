@@ -4,6 +4,7 @@ allow_from_env: false
 
 filesystem:
   paths-add:
+    "/dev/net/tun": dev
     "~/.codex": write
     "~/.codex/packages/standalone": read
     "~/.local/bin/codex": read

@@ -776,12 +776,13 @@ fn parse_mode(raw: &str, label: &str, key: &str) -> Result<PathMode> {
     match raw {
         "read" => Ok(PathMode::Read),
         "write" => Ok(PathMode::Write),
+        "dev" => Ok(PathMode::Dev),
         "deny" => Ok(PathMode::Deny),
         "tmpfs" => Ok(PathMode::Tmpfs),
         "ephemeral" => Ok(PathMode::Ephemeral),
         "cache" => Ok(PathMode::Cache),
         _ => Err(Error::usage(format!(
-            "{label}: path '{key}': invalid mode '{raw}' (expected read, write, deny, tmpfs, ephemeral, or cache)"
+            "{label}: path '{key}': invalid mode '{raw}' (expected read, write, dev, deny, tmpfs, ephemeral, or cache)"
         ))),
     }
 }

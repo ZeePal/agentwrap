@@ -210,6 +210,14 @@ pub fn verify_rule_symlink_safety_cached(
                 )));
             }
         }
+        PathMode::Dev => {
+            return Err(Error::runtime(format!(
+                "symlink '{}' resolves to '{}' for dev rule; mount '{}' directly",
+                sym.display(),
+                target.display(),
+                target.display()
+            )));
+        }
         PathMode::Deny => {
             if is_covered_by_any(&target, readable_or_writable_roots, cache) {
                 return Err(Error::runtime(format!(

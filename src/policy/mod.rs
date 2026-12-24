@@ -33,6 +33,7 @@ const FORBIDDEN_BROAD_HOST_BINDS: &[&str] = &["/run", "/var/run", "/tmp", "/dev/
 pub enum PathMode {
     Read,
     Write,
+    Dev,
     Deny,
     Tmpfs,
     Ephemeral,
@@ -44,6 +45,7 @@ impl PathMode {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Dev => "dev",
             Self::Deny => "deny",
             Self::Tmpfs => "tmpfs",
             Self::Ephemeral => "ephemeral",
@@ -186,7 +188,7 @@ pub enum MissingPolicy {
     Reserve(EntryKind),
 }
 
-/// Validated missing-path behavior for `write` rules (`reserve` is unrepresentable).
+/// Validated missing-path behavior for `write` and `dev` rules (`reserve` is unrepresentable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMissing {
@@ -216,6 +218,7 @@ pub struct PathRuleInput {
 pub enum PathRule {
     Read { missing: MissingPolicy },
     Write { missing: WriteMissing },
+    Dev { missing: WriteMissing },
     Deny { missing: MissingPolicy },
     Tmpfs { size: TmpfsSize },
     Ephemeral { name: MountName },
@@ -227,6 +230,7 @@ impl PathRule {
         match self {
             Self::Read { .. } => PathMode::Read,
             Self::Write { .. } => PathMode::Write,
+            Self::Dev { .. } => PathMode::Dev,
             Self::Deny { .. } => PathMode::Deny,
             Self::Tmpfs { .. } => PathMode::Tmpfs,
             Self::Ephemeral { .. } => PathMode::Ephemeral,
@@ -250,7 +254,7 @@ impl PathRule {
         match mode {
             PathMode::Tmpfs => Self::normalize_tmpfs(key, input),
             PathMode::Ephemeral | PathMode::Cache => Self::normalize_named_mount(key, mode, input),
-            PathMode::Read | PathMode::Write | PathMode::Deny => {
+            PathMode::Read | PathMode::Write | PathMode::Dev | PathMode::Deny => {
                 Self::normalize_bind_or_deny(key, mode, input)
             }
         }
@@ -271,7 +275,7 @@ impl PathRule {
             return Self::normalize_glob(key, mode, input.if_missing, input.kind);
         }
 
-        if mode == PathMode::Write {
+        if matches!(mode, PathMode::Write | PathMode::Dev) {
             if input.kind.is_some() {
                 return Err(Error::usage(format!(
                     "path '{key}': 'kind' is only valid when if_missing is 'reserve'"
@@ -282,11 +286,16 @@ impl PathRule {
                 Some(IfMissing::Error) => WriteMissing::Error,
                 Some(IfMissing::Reserve) => {
                     return Err(Error::usage(format!(
-                        "path '{key}': mode 'write' cannot use if_missing: reserve"
+                        "path '{key}': mode '{}' cannot use if_missing: reserve",
+                        mode.as_str()
                     )));
                 }
             };
-            return Ok(Self::Write { missing });
+            return Ok(match mode {
+                PathMode::Write => Self::Write { missing },
+                PathMode::Dev => Self::Dev { missing },
+                _ => unreachable!(),
+            });
         }
 
         let resolved_missing = match (mode, input.if_missing) {
@@ -383,9 +392,10 @@ impl PathRule {
         if_missing: Option<IfMissing>,
         kind: Option<EntryKind>,
     ) -> Result<Self> {
-        if mode == PathMode::Write {
+        if matches!(mode, PathMode::Write | PathMode::Dev) {
             return Err(Error::usage(format!(
-                "glob path '{key}': mode 'write' is not allowed on globs"
+                "glob path '{key}': mode '{}' is not allowed on globs",
+                mode.as_str()
             )));
         }
         if let Some(m) = if_missing {
@@ -666,12 +676,19 @@ pub fn validate_path_target(display_key: &str, normalized_path: &Path, mode: Pat
             mode.as_str()
         )));
     }
-    if matches!(mode, PathMode::Read | PathMode::Write)
+    if matches!(mode, PathMode::Read | PathMode::Write | PathMode::Dev)
         && FORBIDDEN_BROAD_HOST_BINDS.contains(&path_str)
     {
         return Err(Error::usage(format!(
             "path '{display_key}': broad host bind (mode '{}') on '{path_str}' is forbidden (use mode 'ephemeral'/'tmpfs' or mount a specific sub-path)",
             mode.as_str()
+        )));
+    }
+    if mode == PathMode::Dev
+        && (!path_str.starts_with("/dev/") || path_str.starts_with("/dev/shm/"))
+    {
+        return Err(Error::usage(format!(
+            "path '{display_key}': mode 'dev' only supports sub-paths under '/dev/' (excluding '/dev/shm')"
         )));
     }
     Ok(())
@@ -680,6 +697,11 @@ pub fn validate_path_target(display_key: &str, normalized_path: &Path, mode: Pat
 /// Lexically validates literal absolute keys at policy parse/merge time.
 pub fn validate_static_path_key(key: &str, mode: PathMode) -> Result<()> {
     if !key.starts_with('/') {
+        if mode == PathMode::Dev {
+            return Err(Error::usage(format!(
+                "path '{key}': mode 'dev' only supports sub-paths under '/dev/' (excluding '/dev/shm')"
+            )));
+        }
         return Ok(());
     }
     let norm = normalize_lexical(Path::new(key))?;
@@ -837,6 +859,30 @@ mod tests {
             }
         )
         .is_err());
+
+        let tun = PathRule::normalized("/dev/net/tun", PathMode::Dev, PathRuleInput::default()).unwrap();
+        assert_eq!(tun, PathRule::Dev { missing: WriteMissing::Skip });
+        let tun_req = PathRule::normalized(
+            "/dev/net/tun",
+            PathMode::Dev,
+            PathRuleInput {
+                if_missing: Some(IfMissing::Error),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tun_req, PathRule::Dev { missing: WriteMissing::Error });
+        assert!(PathRule::normalized("/dev/net/tun", PathMode::Dev, PathRuleInput {
+            if_missing: Some(IfMissing::Reserve),
+            ..Default::default()
+        }).is_err());
+        assert!(PathRule::normalized("/dev/net/*", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(PathRule::normalized("/dev", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(PathRule::normalized("/dev/shm", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(PathRule::normalized("/dev/shm/foo", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(PathRule::normalized("/etc/passwd", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(PathRule::normalized("~/dev/tun", PathMode::Dev, PathRuleInput::default()).is_err());
+        assert!(serde_json::from_str::<PathRule>(r#"{"mode":"dev","missing":"reserve"}"#).is_err());
     }
 
     #[test]

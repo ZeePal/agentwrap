@@ -452,7 +452,7 @@ fn literal_flag(arg: &BwrapArg) -> Option<&str> {
 
 fn bwrap_flag_arity(flag: &str) -> usize {
     match flag {
-        "--ro-bind" | "--bind" | "--ro-bind-fd" | "--bind-fd" | "--ro-bind-data" => 2,
+        "--ro-bind" | "--bind" | "--dev-bind" | "--ro-bind-fd" | "--bind-fd" | "--ro-bind-data" => 2,
         "--proc" | "--dev" | "--tmpfs" | "--dir" | "--remount-ro" | "--cap-drop" | "--seccomp"
         | "--chdir" | "--size" | "--perms" => 1,
         _ => 0,
@@ -676,6 +676,11 @@ fn append_mount_op<'a>(
                 push_lit(args, source);
                 push_lit(args, dest);
             }
+        }
+        MountOp::BindDev { source, dest } => {
+            push_lit(args, "--dev-bind");
+            push_lit(args, source);
+            push_lit(args, dest);
         }
         MountOp::DenyFile { dest } => {
             push_lit(args, "--ro-bind");
@@ -991,6 +996,10 @@ mod tests {
                     source: allowed.clone(),
                     dest: allowed.clone(),
                 },
+                MountOp::BindDev {
+                    source: PathBuf::from("/dev/net/tun"),
+                    dest: PathBuf::from("/dev/net/tun"),
+                },
             ],
             pinned_fds: BTreeMap::new(),
             live_guards: None,
@@ -1023,6 +1032,7 @@ mod tests {
             .find("--remount-ro /home/alice/repo/secret")
             .expect("missing deferred remount-ro");
         assert!(tmpfs_pos < child_pos && child_pos < remount_pos);
+        assert!(rendered.contains("--dev-bind /dev/net/tun /dev/net/tun\n"));
     }
 
     #[test]

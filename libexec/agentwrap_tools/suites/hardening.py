@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+from pathlib import Path
 
 from agentwrap_tools.suites import TestContext, run_aw
 
@@ -33,6 +34,33 @@ except OSError as exc:
 if os.uname().machine == "x86_64":
     rc = libc.syscall(0x40000000 | 39)  # x32 getpid
     assert rc == -1 and ctypes.get_errno() == errno.EPERM, f"x32 errno={ctypes.get_errno()}"
+"""
+
+
+_TUN_OUTER_PROBE = """
+import errno, fcntl, os, struct, sys
+
+fd = os.open("/dev/net/tun", os.O_RDWR)
+try:
+    ifr = struct.pack("16sH22s", b"awprobe0", 0x1001, b"")
+    try:
+        fcntl.ioctl(fd, 0x400454CA, ifr)  # TUNSETIFF
+        sys.exit("TUNSETIFF unexpectedly succeeded in outer netns")
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, f"expected EPERM, got errno={exc.errno}"
+finally:
+    os.close(fd)
+"""
+
+_TUN_NESTED_PROBE = """
+import fcntl, os, struct
+
+fd = os.open("/dev/net/tun", os.O_RDWR)
+try:
+    ifr = struct.pack("16sH22s", b"awprobe0", 0x1001, b"")
+    fcntl.ioctl(fd, 0x400454CA, ifr)  # TUNSETIFF in nested user+net ns
+finally:
+    os.close(fd)
 """
 
 
@@ -98,3 +126,58 @@ def run(ctx: TestContext) -> None:
         ctx.rep.passed("inherited SIGCHLD=SIG_IGN reset to SIG_DFL before spawning bwrap")
     else:
         ctx.rep.failed("agentwrap failed under inherited SIGCHLD=SIG_IGN", sigchld_res.stderr)
+
+    # 3.7 /dev/net/tun opt-in boundary: hidden by default, outer TUNSETIFF denied (EPERM),
+    #     nested userns+netns TUN creation allowed under -p system:codex.
+    if Path("/dev/net/tun").exists():
+        res_hidden = run_aw(
+            [
+                "-p", "system:defaults", "--no-env-profiles", "--net", "none",
+                "/bin/bash", "-c", "! test -e /dev/net/tun",
+            ],
+            ws,
+        )
+        res_outer = run_aw(
+            [
+                "-p", "system:defaults", "-p", "system:codex", "--no-env-profiles", "--net", "isolated",
+                "python3", "-c", _TUN_OUTER_PROBE,
+            ],
+            ws,
+        )
+        res_nested = run_aw(
+            [
+                "-p", "system:defaults", "-p", "system:codex", "--no-env-profiles", "--net", "isolated",
+                "unshare", "-Urn", "python3", "-c", _TUN_NESTED_PROBE,
+            ],
+            ws,
+        )
+        res_host_rejected = run_aw(
+            [
+                "-p", "system:defaults", "-p", "system:codex", "--no-env-profiles", "--net", "host",
+                "/bin/true",
+            ],
+            ws,
+        )
+        if (
+            res_hidden.returncode == 0
+            and res_outer.returncode == 0
+            and res_nested.returncode == 0
+            and res_host_rejected.returncode != 0
+        ):
+            ctx.rep.passed(
+                "/dev/net/tun hidden by default; mode: dev blocks --net host & outer TUNSETIFF, allows nested netns TUN"
+            )
+        else:
+            detail = "\n".join(
+                s
+                for s in (
+                    res_hidden.stderr,
+                    res_outer.stderr,
+                    res_nested.stderr,
+                    res_host_rejected.stderr,
+                )
+                if s.strip()
+            )
+            ctx.rep.failed("/dev/net/tun opt-in isolation probe failed", detail)
+    else:
+        ctx.rep.skipped("/dev/net/tun probe: host has no /dev/net/tun")

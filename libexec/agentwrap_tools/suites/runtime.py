@@ -326,6 +326,63 @@ def _probe_codex_sandbox(ctx: TestContext) -> None:
         detail = (res.stdout + "\n" + res.stderr).strip()
         ctx.rep.failed("codex inner sandbox failed inside sandbox (-p codex)", detail)
 
+    if not Path("/dev/net/tun").exists():
+        ctx.rep.skipped("codex transparent-tcp probe: host has no /dev/net/tun")
+        return
+
+    help_res = subprocess.run(
+        [codex, "sandbox", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if "--transparent-tcp" not in (help_res.stdout + help_res.stderr):
+        ctx.rep.skipped("codex transparent-tcp probe: installed codex lacks --transparent-tcp")
+        return
+
+    c_home = ctx.tmp_root / "codex_tun_home"
+    c_home.mkdir(parents=True)
+    (c_home / "config.toml").write_text(
+        'default_permissions = "awtest"\n'
+        "[features.network_proxy]\n"
+        "enabled = true\n"
+        "enable_socks5 = true\n"
+        "transparent_tcp = true\n"
+        "[permissions.awtest.filesystem]\n"
+        '":root" = "read"\n'
+        '":workspace_roots" = "read"\n'
+        "[permissions.awtest.network]\n"
+        "enabled = true\n"
+        "[permissions.awtest.network.domains]\n"
+        '"example.com" = "allow"\n',
+        encoding="utf-8",
+    )
+    tun_cmd = (
+        f"set -e; "
+        f'grep -q "127.0.0.53" /etc/resolv.conf; '
+        f"grep -q codextun /proc/net/dev; "
+        f"if touch {c_ws}/blocked_tun.txt 2>/dev/null; then echo WROTE; else echo TUN_RO_OK; fi"
+    )
+    tun_res = run_aw(
+        [
+            "-p", "codex",
+            "--net", "isolated",
+            "-w", str(c_ws),
+            "-w", str(c_home),
+            "-e", f"CODEX_HOME={c_home}",
+            codex, "sandbox", "-P", "awtest", "--transparent-tcp", "--", "/bin/sh", "-c", tun_cmd,
+        ],
+        c_ws,
+    )
+    if tun_res.returncode == 0 and "TUN_RO_OK" in tun_res.stdout and not (c_ws / "blocked_tun.txt").exists():
+        ctx.rep.passed(
+            "codex inner sandbox --transparent-tcp works inside sandbox (-p codex, codextun + RO verified)"
+        )
+    else:
+        detail = (tun_res.stdout + "\n" + tun_res.stderr).strip()
+        ctx.rep.failed("codex inner sandbox --transparent-tcp failed inside sandbox (-p codex)", detail)
+
 
 def _probe_agy_sandbox(ctx: TestContext) -> None:
     agy = find_harness_binary("agy", home=ctx.home)
