@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use nix::unistd::Uid;
 use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
@@ -112,6 +113,8 @@ pub fn plan_dry_run_env(
     primary_workspace: Option<&Path>,
     chdir_target: &Path,
     host_home: &Path,
+    uid: Uid,
+    gpu_primary_env: &BTreeMap<String, String>,
 ) -> Result<DryRunEnvPlan> {
     let mut env_files = Vec::with_capacity(policy.environment.env_files.len());
     for raw_file in &policy.environment.env_files {
@@ -126,6 +129,13 @@ pub fn plan_dry_run_env(
     }
 
     let mut entries = BTreeMap::new();
+    entries.insert(
+        "XDG_RUNTIME_DIR".to_string(),
+        format!("/run/user/{}", uid.as_raw()),
+    );
+    for (k, v) in gpu_primary_env {
+        entries.insert(k.clone(), v.clone());
+    }
     let mut dropped_vars = Vec::new();
 
     for (var_name, spec) in &policy.environment.variables {
@@ -213,15 +223,26 @@ pub fn plan_dry_run_env(
     })
 }
 
-/// Resolves `env_files`, `variables`, `PATH`, `PWD`, and `AGENTWRAP_SANDBOX=true` on the host.
+/// Resolves `env_files`, `variables`, `PATH`, `PWD`, `XDG_RUNTIME_DIR`, GPU primary env defaults,
+/// and `AGENTWRAP_SANDBOX=true` on the host.
 pub fn resolve_sandbox_env(
     policy: &Policy,
     primary_workspace: Option<&Path>,
     canon_cwd: &Path,
     host_home: &Path,
+    uid: Uid,
+    gpu_primary_env: &BTreeMap<String, String>,
     cmd_cache: &mut CommandCache,
 ) -> Result<BTreeMap<String, String>> {
     let mut env_map = BTreeMap::new();
+    // Default sandbox-private XDG_RUNTIME_DIR and GPU primary hints (user env_files / variables override).
+    env_map.insert(
+        "XDG_RUNTIME_DIR".to_string(),
+        format!("/run/user/{}", uid.as_raw()),
+    );
+    for (k, v) in gpu_primary_env {
+        env_map.insert(k.clone(), v.clone());
+    }
 
     for raw_file in &policy.environment.env_files {
         let path = resolve_env_file_path(raw_file, primary_workspace, host_home)?.ok_or_else(
@@ -636,7 +657,7 @@ fn parse_command_output(
 mod tests {
     use super::*;
     use crate::policy::{
-        EnvironmentConfig, FilesystemConfig, NetworkConfig, NetworkMode,
+        EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig, NetworkMode,
         WorkspaceConfig, WorkspacePrimary,
     };
 
@@ -653,6 +674,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec!["/usr/bin".to_string(), "/bin".to_string()],
                 env_files: vec![],
@@ -709,10 +731,12 @@ mod tests {
 
         let pol = test_policy(commands, vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), &mut cache).unwrap();
+        let empty_gpu = BTreeMap::new();
+        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), Uid::from_raw(1000), &empty_gpu, &mut cache).unwrap();
         assert_eq!(env.get("A").map(String::as_str), Some("1"));
         assert_eq!(env.get("B").map(String::as_str), Some("2"));
         assert_eq!(env.get("AGENTWRAP_SANDBOX").map(String::as_str), Some("true"));
+        assert_eq!(env.get("XDG_RUNTIME_DIR").map(String::as_str), Some("/run/user/1000"));
         assert_eq!(std::fs::read_to_string(&counter_file).unwrap(), "x");
     }
 
@@ -736,7 +760,8 @@ mod tests {
         );
         let pol = test_policy(BTreeMap::new(), vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, Some(home), home, home, &mut cache).unwrap();
+        let empty_gpu = BTreeMap::new();
+        let env = resolve_sandbox_env(&pol, Some(home), home, home, Uid::from_raw(1000), &empty_gpu, &mut cache).unwrap();
         assert_eq!(env.get("LITERAL").map(String::as_str), Some("~/.terraform.d/plugin-cache"));
         assert_eq!(
             env.get("EXPANDED").map(String::as_str),
@@ -805,7 +830,8 @@ mod tests {
         let mut pol = test_policy(BTreeMap::new(), vars);
         pol.environment.env_files = vec![":workspace/.env".to_string()];
 
-        let plan = plan_dry_run_env(&pol, Some(tmp.path()), tmp.path(), tmp.path()).unwrap();
+        let empty_gpu = BTreeMap::new();
+        let plan = plan_dry_run_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), Uid::from_raw(1000), &empty_gpu).unwrap();
         if std::env::var_os("HOME").is_some() {
             assert_eq!(plan.entries.get("HOME").map(String::as_str), Some("<PASSTHROUGH>"));
         }
@@ -859,7 +885,8 @@ mod tests {
 
         let pol = test_policy(BTreeMap::new(), vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), &mut cache).unwrap();
+        let empty_gpu = BTreeMap::new();
+        let env = resolve_sandbox_env(&pol, Some(tmp.path()), tmp.path(), tmp.path(), Uid::from_raw(1000), &empty_gpu, &mut cache).unwrap();
         assert_eq!(env.get("TRIMMED").map(String::as_str), Some("my-secret"));
         assert_eq!(env.get("RAW").map(String::as_str), Some("  \tmy-secret\r\n  "));
     }
@@ -904,7 +931,8 @@ mod tests {
 
         let pol = test_policy(BTreeMap::new(), vars);
         let mut cache = CommandCache::default();
-        let env = resolve_sandbox_env(&pol, None, home, home, &mut cache).unwrap();
+        let empty_gpu = BTreeMap::new();
+        let env = resolve_sandbox_env(&pol, None, home, home, Uid::from_raw(1000), &empty_gpu, &mut cache).unwrap();
         assert_eq!(env.get("FROM_HOME").map(String::as_str), Some("from-home"));
         assert!(!env.contains_key("OPT_WS"));
 
@@ -918,9 +946,9 @@ mod tests {
                 required: true,
             },
         );
-        assert!(resolve_sandbox_env(&req_pol, None, home, home, &mut cache).is_err());
+        assert!(resolve_sandbox_env(&req_pol, None, home, home, Uid::from_raw(1000), &empty_gpu, &mut cache).is_err());
 
-        let dry = plan_dry_run_env(&req_pol, None, home, home).unwrap();
+        let dry = plan_dry_run_env(&req_pol, None, home, home, Uid::from_raw(1000), &empty_gpu).unwrap();
         assert_eq!(
             dry.entries.get("REQ_WS").map(String::as_str),
             Some("<FILE::workspace/secret:NO_WORKSPACE_REQUIRED>")
@@ -929,8 +957,74 @@ mod tests {
         // :workspace env_file fails closed when no primary workspace is mounted.
         let mut env_file_pol = pol;
         env_file_pol.environment.env_files = vec![":workspace/.env".to_string()];
-        assert!(resolve_sandbox_env(&env_file_pol, None, home, home, &mut cache).is_err());
-        assert!(plan_dry_run_env(&env_file_pol, None, home, home).is_err());
+        assert!(resolve_sandbox_env(&env_file_pol, None, home, home, Uid::from_raw(1000), &empty_gpu, &mut cache).is_err());
+        assert!(plan_dry_run_env(&env_file_pol, None, home, home, Uid::from_raw(1000), &empty_gpu).is_err());
+    }
+
+    #[test]
+    fn xdg_runtime_dir_and_gpu_primary_env_respect_user_overrides_and_drops() {
+        let home = Path::new("/home/alice");
+        let gpu_env = BTreeMap::from([
+            ("DRI_PRIME".to_string(), "pci-0000_01_00_0".to_string()),
+            ("MESA_VK_DEVICE_SELECT".to_string(), "1002:73df!".to_string()),
+        ]);
+
+        // Default: XDG_RUNTIME_DIR and GPU primary env vars are injected.
+        let pol_default = test_policy(BTreeMap::new(), BTreeMap::new());
+        let mut cache = CommandCache::default();
+        let env_def = resolve_sandbox_env(
+            &pol_default,
+            None,
+            home,
+            home,
+            Uid::from_raw(1042),
+            &gpu_env,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(env_def.get("XDG_RUNTIME_DIR").map(String::as_str), Some("/run/user/1042"));
+        assert_eq!(env_def.get("DRI_PRIME").map(String::as_str), Some("pci-0000_01_00_0"));
+        assert_eq!(env_def.get("MESA_VK_DEVICE_SELECT").map(String::as_str), Some("1002:73df!"));
+
+        // Explicit user set/drop overrides both XDG_RUNTIME_DIR and GPU primary vars.
+        let vars = BTreeMap::from([
+            ("XDG_RUNTIME_DIR".to_string(), EnvVarSpec::Drop),
+            (
+                "DRI_PRIME".to_string(),
+                EnvVarSpec::Set {
+                    value: "0".to_string(),
+                    expand_tilde: false,
+                },
+            ),
+            ("MESA_VK_DEVICE_SELECT".to_string(), EnvVarSpec::Drop),
+        ]);
+        let pol_override = test_policy(BTreeMap::new(), vars);
+        let env_ov = resolve_sandbox_env(
+            &pol_override,
+            None,
+            home,
+            home,
+            Uid::from_raw(1042),
+            &gpu_env,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(!env_ov.contains_key("XDG_RUNTIME_DIR"));
+        assert_eq!(env_ov.get("DRI_PRIME").map(String::as_str), Some("0"));
+        assert!(!env_ov.contains_key("MESA_VK_DEVICE_SELECT"));
+
+        let dry_ov = plan_dry_run_env(
+            &pol_override,
+            None,
+            home,
+            home,
+            Uid::from_raw(1042),
+            &gpu_env,
+        )
+        .unwrap();
+        assert!(!dry_ov.entries.contains_key("XDG_RUNTIME_DIR"));
+        assert_eq!(dry_ov.entries.get("DRI_PRIME").map(String::as_str), Some("0"));
+        assert!(!dry_ov.entries.contains_key("MESA_VK_DEVICE_SELECT"));
     }
 
     #[test]

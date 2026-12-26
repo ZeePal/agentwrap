@@ -8,7 +8,8 @@ use crate::policy::strict_yaml::{
 pub use crate::policy::strict_yaml::MAX_YAML_BYTES;
 use crate::policy::{
     is_reserved_env_name, is_valid_env_name, is_valid_path_key, CommandExec, CommandFormat,
-    CommandSpec, EntryKind, EnvVarSpec, IfMissing, NetworkMode, PathMode, PathRule, PathRuleInput,
+    CommandSpec, EntryKind, EnvVarSpec, GpuDeviceSelector, GpuMissing, GpuMode,
+    GpuPrimarySelector, HeadlessGui, IfMissing, NetworkMode, PathMode, PathRule, PathRuleInput,
     ProfileRef, ProfileScope, TmpfsSize, WorkspacePrimary,
 };
 
@@ -371,6 +372,15 @@ pub struct RawNetwork {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct RawGpu {
+    pub mode: Option<GpuMode>,
+    pub device: Option<GpuDeviceSelector>,
+    pub primary: Option<GpuPrimarySelector>,
+    pub if_missing: Option<GpuMissing>,
+    pub headless_gui: Option<HeadlessGui>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RawEnvironment {
     pub path: PathListOp,
     pub env_files: ListOp,
@@ -386,6 +396,7 @@ pub struct RawPolicyFile {
     pub workspace: RawWorkspace,
     pub filesystem: RawFilesystem,
     pub network: RawNetwork,
+    pub gpu: RawGpu,
     pub environment: RawEnvironment,
 }
 
@@ -404,6 +415,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
     let mut workspace = RawWorkspace::default();
     let mut filesystem = RawFilesystem::default();
     let mut network = RawNetwork::default();
+    let mut gpu = RawGpu::default();
     let mut environment = RawEnvironment::default();
 
     for (key, val) in entries {
@@ -424,6 +436,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
             "workspace" => workspace = decode_workspace(val, label, kind)?,
             "filesystem" => filesystem = decode_filesystem(val, label, kind)?,
             "network" => network = decode_network(val, label)?,
+            "gpu" => gpu = decode_gpu(val, label)?,
             "environment" => environment = decode_environment(val, label, kind)?,
             other => {
                 return Err(Error::usage(format!(
@@ -461,6 +474,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
         workspace,
         filesystem,
         network,
+        gpu,
         environment,
     })
 }
@@ -801,6 +815,54 @@ fn decode_network(val: YamlVal, label: &str) -> Result<RawNetwork> {
         }
     }
     Ok(out)
+}
+
+fn decode_gpu(val: YamlVal, label: &str) -> Result<RawGpu> {
+    let entries = expect_map(val, label, "gpu")?;
+    let mut out = RawGpu::default();
+    for (k, v) in entries {
+        match k.as_str() {
+            "mode" => {
+                let raw = expect_str(v, label, "gpu.mode")?;
+                out.mode = Some(GpuMode::parse(&raw)?);
+            }
+            "device" => {
+                let raw = expect_str(v, label, "gpu.device")?;
+                out.device = Some(GpuDeviceSelector::parse(&raw)?);
+            }
+            "primary" => {
+                let raw = expect_str(v, label, "gpu.primary")?;
+                out.primary = Some(GpuPrimarySelector::parse(&raw)?);
+            }
+            "if_missing" => {
+                let raw = expect_str(v, label, "gpu.if_missing")?;
+                out.if_missing = Some(GpuMissing::parse(&raw)?);
+            }
+            "headless_gui" => {
+                out.headless_gui = Some(decode_headless_gui(v, label)?);
+            }
+            other => {
+                return Err(Error::usage(format!(
+                    "{label}: unknown key 'gpu.{other}'"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_headless_gui(val: YamlVal, label: &str) -> Result<HeadlessGui> {
+    match val {
+        YamlVal::Str(s) => HeadlessGui::parse_scalar(&s)
+            .map_err(|e| Error::usage(format!("{label}: {e}"))),
+        YamlVal::Seq(_) => {
+            let argv = expect_str_list(val, label, "gpu.headless_gui")?;
+            HeadlessGui::parse_argv(argv).map_err(|e| Error::usage(format!("{label}: {e}")))
+        }
+        _ => Err(Error::usage(format!(
+            "{label}: gpu.headless_gui must be 'builtin', 'none', a wrapper path string, or a list of argv strings"
+        ))),
+    }
 }
 
 fn decode_environment(val: YamlVal, label: &str, kind: FileKind) -> Result<RawEnvironment> {
@@ -1245,6 +1307,53 @@ mod tests {
 
         let legacy = "schema_version: 1\nfilesystem:\n  glob_scan_max_depth: 4\n";
         assert!(parse_policy_yaml(legacy, "legacy.yaml", FileKind::Profile).is_err());
+    }
+
+    #[test]
+    fn validates_gpu_section_and_rejects_invalid_values() {
+        let ok = "schema_version: 1\ngpu:\n  mode: render\n  device: discrete\n  primary: 0000:01:00.0\n  if_missing: error\n  headless_gui: none\n";
+        let raw = parse_policy_yaml(ok, "ok.yaml", FileKind::Profile).unwrap();
+        assert_eq!(raw.gpu.mode, Some(GpuMode::Render));
+        assert_eq!(raw.gpu.device, Some(GpuDeviceSelector::parse("discrete").unwrap()));
+        assert_eq!(raw.gpu.primary, Some(GpuPrimarySelector::parse("0000:01:00.0").unwrap()));
+        assert_eq!(raw.gpu.if_missing, Some(GpuMissing::Error));
+        assert_eq!(raw.gpu.headless_gui, Some(HeadlessGui::None));
+
+        let custom_scalar = "schema_version: 1\ngpu:\n  headless_gui: ~/.local/bin/my-gui\n";
+        let raw_s = parse_policy_yaml(custom_scalar, "s.yaml", FileKind::Profile).unwrap();
+        assert_eq!(
+            raw_s.gpu.headless_gui,
+            Some(HeadlessGui::Command(vec!["~/.local/bin/my-gui".to_string()]))
+        );
+
+        let custom_list = "schema_version: 1\ngpu:\n  headless_gui: [/opt/my-gui, --flag]\n";
+        let raw_l = parse_policy_yaml(custom_list, "l.yaml", FileKind::Profile).unwrap();
+        assert_eq!(
+            raw_l.gpu.headless_gui,
+            Some(HeadlessGui::Command(vec![
+                "/opt/my-gui".to_string(),
+                "--flag".to_string()
+            ]))
+        );
+
+        // Unknown key rejected.
+        let unknown = "schema_version: 1\ngpu:\n  mode: render\n  extra: true\n";
+        assert!(parse_policy_yaml(unknown, "u.yaml", FileKind::Profile).is_err());
+
+        // Invalid mode / selector / if_missing / headless_gui rejected.
+        for bad in [
+            "schema_version: 1\ngpu:\n  mode: full\n",
+            "schema_version: 1\ngpu:\n  device: card0\n",
+            "schema_version: 1\ngpu:\n  device: auto\n",
+            "schema_version: 1\ngpu:\n  primary: all\n",
+            "schema_version: 1\ngpu:\n  primary: 0000:00:02.9\n",
+            "schema_version: 1\ngpu:\n  if_missing: reserve\n",
+            "schema_version: 1\ngpu:\n  headless_gui: relative/script\n",
+            "schema_version: 1\ngpu:\n  headless_gui: []\n",
+            "schema_version: 1\ngpu:\n  headless_gui: [builtin]\n",
+        ] {
+            assert!(parse_policy_yaml(bad, "bad.yaml", FileKind::Profile).is_err(), "expected error for: {bad}");
+        }
     }
 
     #[test]

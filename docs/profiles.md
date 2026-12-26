@@ -27,7 +27,7 @@ Policies merge deterministically from lowest to highest precedence ([src/policy/
 1. **Base `defaults`** (`~/.config/agentwrap/defaults.yaml` or `/etc/agentwrap/defaults.yaml`)
 2. **CLI `-p` profiles** (left-to-right; each expands its `extends` DAG root-to-leaf, deduplicated by origin + name)
 3. **Host `AGENTWRAP_PROFILES`** (left-to-right unless `--no-env-profiles`; every node in the DAG must have `allow_from_env: true`)
-4. **Ad-hoc CLI flags** (`-r`, `-w`, `-d`, `--deny-file`, `-e`, `--env-file`, `--net`, `--ro`, `--cwd`)
+4. **Ad-hoc CLI flags** (`-r`, `-w`, `-d`, `--deny-file`, `-e`, `--env-file`, `--net`, `--gpu`, `--gpu-device`, `--gpu-primary`, `--headless-gui`, `--ro`, `--cwd`)
 5. **Compiled-in invariants** (`AGENTWRAP_SANDBOX=true`, canonical `PWD`, strip `AGENTWRAP_PROFILES`, canonical config write-protection guard)
 
 Merge rules:
@@ -48,15 +48,25 @@ Merge rules:
 - **Globs (`read` / `deny` only):** Startup-time snapshot (`follow_links: false`, hidden/`.gitignore`d files included), bounded by `glob_scan.{max_depth,max_matches}` (default `8192`, fail closed). Exact rules override glob rules on the same expanded path.
 - **Stub reservation (`if_missing: reserve`):** Inside a writable ancestor, reserves the first missing component read-only or `000` (using static `empty-file`/`deny-file` for files and `tmpfs` for dirs) and cleans up agentwrap-created empty stubs via ref-counted leases ([src/fs/stubs.rs](../src/fs/stubs.rs)).
 - **Precedence & conflicts:** Shallowest-to-deepest (most-specific wins). Distinct exact keys expanding to the same canonical path with conflicting rules fail closed. Symlinks targeting unlisted paths or sitting inside writable roots under `read`/`deny` fail closed ([src/fs/symlink.rs](../src/fs/symlink.rs)).
-- **Reserved targets:** Wholesale mounts over `/`, `/proc`, `/dev`, `/etc`, `/home` and broad `read`/`write` host binds on `/run`, `/var/run`, `/tmp`, `/dev/shm` are rejected.
+- **Reserved targets:** Wholesale mounts over `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/home` and broad `read`/`write` host binds on `/run`, `/var/run`, `/tmp`, `/dev/shm` are rejected.
 
 ### `network`
 - `isolated` (default): enters `agentwrap` netns via `agentwrap-root` (`sudo`); public IPv4 egress only.
 - `none`: `bwrap --unshare-net` + empty `/etc/resolv.conf`; no `sudo`.
 - `host`: shares host netns; no `sudo`.
 
+### `gpu`
+- `mode: none` (default): `/dev/dri` is hidden and `/sys` is empty read-only.
+- `mode: render`: discovers host PCI DRM render nodes (`/dev/dri/renderD*` only, never `/dev/dri/card*`) in pure Rust ([src/gpu.rs](../src/gpu.rs)), binds only selected render node(s), their canonical PCI `/sys/devices/.../<bdf>` directories, and minimal relative symlinks under a synthetic RO-sealed `/sys` bucket (plus optional RO `/etc/{vulkan,glvnd,egl,drirc,OpenCL}` and non-modeset `/dev/nvidia*` compute nodes for NVIDIA GPUs).
+- `device` (`all` default) filters exposed GPUs (`integrated`, `discrete`, `intel`, `amd`, `nvidia`, `renderD<N>`, or PCI BDF like `0000:01:00.0`). Exposing a single GPU makes it inherently primary across all APIs while minimizing kernel attack surface.
+- `primary` (`auto` default) injects primary-GPU hints (`DRI_PRIME`, `MESA_VK_DEVICE_SELECT`, plus `__NV_PRIME_RENDER_OFFLOAD` / `__GLX_VENDOR_LIBRARY_NAME` for NVIDIA) before `environment.variables` (so explicit `set`/`drop` overrides win).
+- `if_missing` (`skip` default) falls back cleanly to CPU when no GPU matches; `error` fails fast with discovered GPU details.
+- `headless_gui` (`builtin` default, active whenever `mode: render`): automatically wraps the sandbox command in `agentwrap`'s built-in Rust Weston (Wayland + Xwayland) + D-Bus supervisor ([src/headless_gui.rs](../src/headless_gui.rs)) while preserving `stdin`/`stdout`/`stderr` untouched for ACP/pipes/TTYs. Set `headless_gui: none` to opt out (pure compute/EGL), or set a mounted wrapper path / argv list (`headless_gui: ~/.local/bin/my-init` or `[/opt/my-init, --flag]`) that sets up the environment and `exec`s `"$@"`.
+- Packaged profiles: `gpu` (`gpu.mode: render`), `gui` (extends `gpu`, enlarges `/dev/shm` to `2g` and `/run` to `256m`), `godot` (extends `gui`, adds isolated Godot cache mounts), and `blender` (extends `gui`, adds isolated `~/.config/blender` cache mount).
+
 ### `environment`
 - Sandbox environment always starts **cleared** from the host ([src/env.rs](../src/env.rs)).
+- `XDG_RUNTIME_DIR` defaults to a sandbox-private `0700` `/run/user/<uid>` directory on the sandbox `/run` tmpfs (never inherited from host unless explicitly passed; overridable/droppable via `variables`).
 - `path` is the sole source of `PATH`; `PATH`, `AGENTWRAP_SANDBOX`, and `AGENTWRAP_PROFILES` are rejected in `variables` and `env_files`.
 - `env_files` and `file` variables read on the host (`O_NOFOLLOW`, `64 KiB` cap) before `sudo`; `variables` override `env_files`.
 - `commands` run lazily on the host as the calling user (inheriting host env), at most once each, with `timeout_secs` (default `30`) and `max_output_bytes` (default `65536`). Prefer `argv` over `shell`.

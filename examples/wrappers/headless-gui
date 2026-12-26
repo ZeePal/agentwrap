@@ -1,0 +1,157 @@
+#!/bin/sh
+# Reference custom headless GUI wrapper template for `gpu.headless_gui: /path/to/script`.
+#
+# Note: agentwrap already builds this supervisor into the binary and enables it
+# automatically whenever `gpu.mode: render` is active (`gpu.headless_gui: builtin`).
+# Use or adapt this script only when replacing the built-in supervisor with custom
+# setup (mount it RO and set `gpu.headless_gui: /path/to/script`, preserving
+# stdin/stdout/stderr for the target command).
+set -eu
+
+if [ "$#" -lt 1 ]; then
+    echo "usage: headless-gui <command> [args...]" >&2
+    exit 2
+fi
+
+if ! command -v weston >/dev/null 2>&1; then
+    echo "headless-gui: weston is not installed or not in PATH" >&2
+    exit 127
+fi
+
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR
+if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR"
+fi
+
+WAYLAND_DISPLAY="wayland-aw-$$"
+export WAYLAND_DISPLAY
+wayland_sock="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+weston_log="$(mktemp "${TMPDIR:-/tmp}/headless-gui-weston.XXXXXX.log")"
+weston_pid=""
+dbus_sock="$XDG_RUNTIME_DIR/dbus-aw-$$.sock"
+dbus_log="$(mktemp "${TMPDIR:-/tmp}/headless-gui-dbus.XXXXXX.log")"
+dbus_pid=""
+
+# shellcheck disable=SC2317 # Invoked indirectly from cleanup trap.
+stop_bg_pid() {
+    pid="$1"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    fi
+}
+
+# shellcheck disable=SC2317 # Invoked indirectly via trap.
+cleanup() {
+    stop_bg_pid "$dbus_pid"
+    stop_bg_pid "$weston_pid"
+    rm -f "$dbus_sock" "$dbus_log" "$wayland_sock" "${wayland_sock}.lock" "$weston_log"
+}
+trap cleanup EXIT INT TERM
+
+# Ensure X11 socket directory exists inside sandbox ephemeral /tmp before starting Xwayland.
+if [ ! -d /tmp/.X11-unix ]; then
+    mkdir -p /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix
+fi
+
+# Snapshot any pre-existing X11 sockets so we bind the newly spawned Xwayland display.
+pre_x11=""
+for sock in /tmp/.X11-unix/X*; do
+    [ -S "$sock" ] || continue
+    pre_x11="${pre_x11} ${sock} "
+done
+
+weston \
+    --backend=headless \
+    --use-gl \
+    --xwayland \
+    --socket="$WAYLAND_DISPLAY" \
+    --idle-time=0 \
+    </dev/null >"$weston_log" 2>&1 &
+weston_pid=$!
+
+find_new_x11_display() {
+    for sock in /tmp/.X11-unix/X*; do
+        [ -S "$sock" ] || continue
+        case "$pre_x11" in
+            *" $sock "*) continue ;;
+        esac
+        base="${sock##*/X}"
+        printf ':%s' "$base"
+        return 0
+    done
+    return 1
+}
+
+# Wait up to 5s for both the Wayland and Xwayland sockets to become ready.
+display_val=""
+i=0
+while [ "$i" -lt 50 ]; do
+    if ! kill -0 "$weston_pid" 2>/dev/null; then
+        echo "headless-gui: weston exited prematurely:" >&2
+        cat "$weston_log" >&2
+        exit 1
+    fi
+    if [ -S "$wayland_sock" ]; then
+        if display_val="$(find_new_x11_display)"; then
+            break
+        fi
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ ! -S "$wayland_sock" ]; then
+    echo "headless-gui: timed out waiting for Wayland socket $wayland_sock:" >&2
+    cat "$weston_log" >&2
+    exit 1
+fi
+
+if [ -n "$display_val" ]; then
+    DISPLAY="$display_val"
+    export DISPLAY
+else
+    echo "headless-gui: timed out waiting for Xwayland socket in /tmp/.X11-unix:" >&2
+    cat "$weston_log" >&2
+    exit 1
+fi
+
+if command -v dbus-daemon >/dev/null 2>&1; then
+    rm -f "$dbus_sock"
+    dbus-daemon --session --nofork --nopidfile --address="unix:path=$dbus_sock" \
+        </dev/null >"$dbus_log" 2>&1 &
+    dbus_pid=$!
+    i=0
+    while [ "$i" -lt 25 ]; do
+        if ! kill -0 "$dbus_pid" 2>/dev/null; then
+            echo "headless-gui: dbus-daemon exited prematurely:" >&2
+            cat "$dbus_log" >&2
+            exit 1
+        fi
+        [ -S "$dbus_sock" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ ! -S "$dbus_sock" ]; then
+        echo "headless-gui: timed out waiting for dbus-daemon socket $dbus_sock:" >&2
+        cat "$dbus_log" >&2
+        exit 1
+    fi
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$dbus_sock"
+    export DBUS_SESSION_BUS_ADDRESS
+fi
+
+rc=0
+"$@" || rc=$?
+exit "$rc"

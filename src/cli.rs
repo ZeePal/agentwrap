@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::error::{Error, Result};
-use crate::policy::{NetworkMode, ProfileRef};
+use crate::policy::{
+    GpuDeviceSelector, GpuMode, GpuPrimarySelector, HeadlessGui, NetworkMode, ProfileRef,
+};
 
 /// Validated 32-lowercase-hex Phase 1 -> Phase 2 handoff identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub enum CliAction {
         command: CommandInvocation,
     },
     HandoffPhase2(HandoffId),
+    InternalHeadlessGui(CommandInvocation),
 
     DryRun {
         policy: Box<PolicyArgs>,
@@ -87,6 +90,10 @@ pub struct PolicyArgs {
     pub no_env_profiles: bool,
     pub overrides: Vec<AdhocOverride>,
     pub net_mode: Option<NetworkMode>,
+    pub gpu_mode: Option<GpuMode>,
+    pub gpu_device: Option<GpuDeviceSelector>,
+    pub gpu_primary: Option<GpuPrimarySelector>,
+    pub headless_gui: Option<HeadlessGui>,
     pub workspace_cwd: bool,
 }
 
@@ -108,6 +115,9 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = argv.into_iter().map(Into::into).collect();
+    if let Some(action) = check_internal_headless_gui(&args)? {
+        return Ok(action);
+    }
     if let Some(action) = check_phase2_handoff(&args)? {
         return Ok(action);
     }
@@ -149,6 +159,18 @@ where
     if state.full_mode && !state.show_mode {
         return Err(Error::usage("--full can only be used with --show"));
     }
+    if state.policy.gpu_mode == Some(GpuMode::None)
+        && (state.policy.gpu_device.is_some()
+            || state.policy.gpu_primary.is_some()
+            || matches!(
+                state.policy.headless_gui,
+                Some(HeadlessGui::Builtin | HeadlessGui::Command(_))
+            ))
+    {
+        return Err(Error::usage(
+            "--gpu none cannot be combined with --gpu-device, --gpu-primary, or active --headless-gui",
+        ));
+    }
     if state.check_mode {
         if command.is_some() {
             return Err(Error::usage("--check does not accept a <COMMAND>"));
@@ -175,6 +197,20 @@ where
         policy: Box::new(state.policy),
         command,
     })
+}
+
+fn check_internal_headless_gui(args: &[String]) -> Result<Option<CliAction>> {
+    if args.get(1).map(String::as_str) != Some("--internal-headless-gui") {
+        return Ok(None);
+    }
+    let program = args
+        .get(2)
+        .ok_or_else(|| Error::usage("--internal-headless-gui requires <COMMAND>"))?
+        .clone();
+    Ok(Some(CliAction::InternalHeadlessGui(CommandInvocation {
+        program,
+        args: args[3..].to_vec(),
+    })))
 }
 
 fn check_phase2_handoff(args: &[String]) -> Result<Option<CliAction>> {
@@ -271,6 +307,38 @@ fn parse_option(arg: &str, args: &[String], idx: usize, state: &mut ParserState)
             }
             let (val, next) = take_value(flag, inline_val, args, idx)?;
             state.policy.net_mode = Some(NetworkMode::parse(&val)?);
+            Ok(next)
+        }
+        "--gpu" => {
+            if state.policy.gpu_mode.is_some() {
+                return Err(Error::usage("--gpu may only be specified once"));
+            }
+            let (val, next) = take_value(flag, inline_val, args, idx)?;
+            state.policy.gpu_mode = Some(GpuMode::parse(&val)?);
+            Ok(next)
+        }
+        "--gpu-device" => {
+            if state.policy.gpu_device.is_some() {
+                return Err(Error::usage("--gpu-device may only be specified once"));
+            }
+            let (val, next) = take_value(flag, inline_val, args, idx)?;
+            state.policy.gpu_device = Some(GpuDeviceSelector::parse(&val)?);
+            Ok(next)
+        }
+        "--gpu-primary" => {
+            if state.policy.gpu_primary.is_some() {
+                return Err(Error::usage("--gpu-primary may only be specified once"));
+            }
+            let (val, next) = take_value(flag, inline_val, args, idx)?;
+            state.policy.gpu_primary = Some(GpuPrimarySelector::parse(&val)?);
+            Ok(next)
+        }
+        "--headless-gui" => {
+            if state.policy.headless_gui.is_some() {
+                return Err(Error::usage("--headless-gui may only be specified once"));
+            }
+            let (val, next) = take_value(flag, inline_val, args, idx)?;
+            state.policy.headless_gui = Some(HeadlessGui::parse_scalar(&val)?);
             Ok(next)
         }
         "--ro" => {
@@ -416,6 +484,10 @@ pub fn usage_text() -> String {
          \x20 -e, --env <VAR|VAR=VALUE>      Pass through or set sandbox env variable\n\
          \x20     --env-file <path>          Append KEY=VALUE file loaded on host\n\
          \x20     --net <isolated|none|host> Override network.mode\n\
+         \x20     --gpu <none|render>        Override gpu.mode\n\
+         \x20     --gpu-device <selector>    Expose specific GPU(s) (implies --gpu render)\n\
+         \x20     --gpu-primary <selector>   Select primary GPU env hints (implies --gpu render)\n\
+         \x20     --headless-gui <mode|path> Override gpu.headless_gui (builtin, none, or wrapper path)\n\
          \x20     --ro                       Mount all workspace roots read-only\n\
          \x20     --cwd                      Use launch cwd without walking up to .git\n\
          \n\
@@ -500,5 +572,92 @@ mod tests {
         assert!(parse_args(["agentwrap", "--show", "--dry-run"]).is_err());
         assert!(parse_args(["agentwrap", "--show", "--check"]).is_err());
         assert!(parse_args(["agentwrap", "--show", "/bin/true"]).is_err());
+    }
+
+    #[test]
+    fn parses_gpu_flags_and_rejects_invalid_combinations() {
+        let ok = parse_args([
+            "agentwrap",
+            "--gpu",
+            "render",
+            "--gpu-device",
+            "discrete",
+            "--gpu-primary",
+            "0000:01:00.0",
+            "/bin/true",
+        ])
+        .unwrap();
+        match ok {
+            CliAction::Run { policy, .. } => {
+                assert_eq!(policy.gpu_mode, Some(GpuMode::Render));
+                assert_eq!(
+                    policy.gpu_device,
+                    Some(GpuDeviceSelector::parse("discrete").unwrap())
+                );
+                assert_eq!(
+                    policy.gpu_primary,
+                    Some(GpuPrimarySelector::parse("0000:01:00.0").unwrap())
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        assert!(parse_args(["agentwrap", "--gpu", "bogus", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--gpu", "render", "--gpu", "none", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--gpu-device", "auto", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--gpu-primary", "all", "/bin/true"]).is_err());
+        assert!(
+            parse_args(["agentwrap", "--gpu", "none", "--gpu-device", "intel", "/bin/true"]).is_err()
+        );
+        assert!(
+            parse_args(["agentwrap", "--gpu", "none", "--gpu-primary", "discrete", "/bin/true"])
+                .is_err()
+        );
+        assert!(
+            parse_args(["agentwrap", "--gpu", "none", "--headless-gui", "builtin", "/bin/true"])
+                .is_err()
+        );
+        assert!(
+            parse_args(["agentwrap", "--gpu", "none", "--headless-gui", "none", "/bin/true"])
+                .is_ok()
+        );
+
+        let custom = parse_args([
+            "agentwrap",
+            "--headless-gui",
+            "~/.local/bin/custom-gui",
+            "/bin/true",
+        ])
+        .unwrap();
+        match custom {
+            CliAction::Run { policy, .. } => {
+                assert_eq!(
+                    policy.headless_gui,
+                    Some(HeadlessGui::Command(vec![
+                        "~/.local/bin/custom-gui".to_string()
+                    ]))
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // --internal-headless-gui passes target command and all flags verbatim.
+        let internal = parse_args([
+            "agentwrap",
+            "--internal-headless-gui",
+            "/usr/bin/agy",
+            "--help",
+            "--",
+            "--flag",
+        ])
+        .unwrap();
+        assert_eq!(
+            internal,
+            CliAction::InternalHeadlessGui(CommandInvocation {
+                program: "/usr/bin/agy".to_string(),
+                args: vec!["--help".to_string(), "--".to_string(), "--flag".to_string()],
+            })
+        );
+        assert!(parse_args(["agentwrap", "--internal-headless-gui"]).is_err());
     }
 }

@@ -38,6 +38,10 @@ agentwrap --list | --print-paths | --help | --version
 | `-e`, `--env <VAR\|VAR=VAL>` | Yes | `pass` or `{ type: set, value: VAL }` (rejects reserved names; avoid secrets in `argv`) |
 | `--env-file <path>` | Yes | Append `<path>` to `environment.env_files` |
 | `--net <isolated\|none\|host>` | No | Override `network.mode` |
+| `--gpu <none\|render>` | No | Override `gpu.mode` |
+| `--gpu-device <selector>` | No | Override `gpu.device` (`all`, `integrated`, `discrete`, `intel`, `amd`, `nvidia`, `renderD<N>`, PCI BDF); implies `--gpu render` if `gpu.mode` is `none` |
+| `--gpu-primary <selector>` | No | Override `gpu.primary` (`auto` or device selector); implies `--gpu render` if `gpu.mode` is `none` |
+| `--headless-gui <builtin\|none\|path>` | No | Override `gpu.headless_gui` (`builtin` auto-starts Weston+Xwayland+D-Bus when `gpu.mode=render`, `none` disables wrapping, or `/abs`/`~/` custom wrapper path; non-`none` implies `--gpu render` if `gpu.mode` is `none`) |
 | `--ro` | No | Shorthand for `:workspace: read` |
 | `--cwd` | No | Shorthand for `workspace.primary: cwd` |
 

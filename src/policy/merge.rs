@@ -10,9 +10,9 @@ use crate::policy::yaml::{ListOp, MapOp, PathListOp, RawPolicyFile};
 use crate::policy::{
     is_glob_pattern, is_reserved_env_name, is_valid_path_key, validate_path_target,
     validate_static_path_key, CommandFormat, EntryKind, EnvVarSpec, EnvironmentConfig,
-    FilesystemConfig, GlobScanConfig, MissingPolicy, NetworkConfig, NetworkMode, PathMode,
-    PathRule, Policy, TmpfsSize, WorkspaceConfig, WorkspacePrimary, WriteMissing,
-    MIN_TMPFS_SIZE_BYTES,
+    FilesystemConfig, GlobScanConfig, GpuConfig, GpuMode, HeadlessGui, MissingPolicy,
+    NetworkConfig, NetworkMode, PathMode, PathRule, Policy, TmpfsSize, WorkspaceConfig,
+    WorkspacePrimary, WriteMissing, MIN_TMPFS_SIZE_BYTES,
 };
 
 /// Merges ordered policy layers (starting from empty baseline defaults) into a `Policy`.
@@ -29,6 +29,7 @@ pub fn merge_layers(layers: &[RawPolicyFile], protected_config_dirs: Vec<PathBuf
         network: NetworkConfig {
             mode: NetworkMode::Isolated,
         },
+        gpu: GpuConfig::default(),
         environment: EnvironmentConfig {
             path: Vec::new(),
             env_files: Vec::new(),
@@ -59,6 +60,22 @@ fn apply_layer(policy: &mut Policy, layer: &RawPolicyFile) {
 
     if let Some(mode) = layer.network.mode {
         policy.network.mode = mode;
+    }
+
+    if let Some(mode) = layer.gpu.mode {
+        policy.gpu.mode = mode;
+    }
+    if let Some(ref device) = layer.gpu.device {
+        policy.gpu.device = device.clone();
+    }
+    if let Some(ref primary) = layer.gpu.primary {
+        policy.gpu.primary = primary.clone();
+    }
+    if let Some(if_missing) = layer.gpu.if_missing {
+        policy.gpu.if_missing = if_missing;
+    }
+    if let Some(ref headless_gui) = layer.gpu.headless_gui {
+        policy.gpu.headless_gui = headless_gui.clone();
     }
 
     apply_path_list_op(&mut policy.environment.path, &layer.environment.path);
@@ -141,6 +158,30 @@ fn apply_map_op<V: Clone>(target: &mut BTreeMap<String, V>, op: &MapOp<V>) {
 pub fn apply_adhoc_overrides(policy: &mut Policy, args: &PolicyArgs) -> Result<()> {
     if let Some(mode) = args.net_mode {
         policy.network.mode = mode;
+    }
+    if let Some(mode) = args.gpu_mode {
+        policy.gpu.mode = mode;
+    }
+    if let Some(ref device) = args.gpu_device {
+        policy.gpu.device = device.clone();
+        if args.gpu_mode.is_none() && policy.gpu.mode == GpuMode::None {
+            policy.gpu.mode = GpuMode::Render;
+        }
+    }
+    if let Some(ref primary) = args.gpu_primary {
+        policy.gpu.primary = primary.clone();
+        if args.gpu_mode.is_none() && policy.gpu.mode == GpuMode::None {
+            policy.gpu.mode = GpuMode::Render;
+        }
+    }
+    if let Some(ref headless_gui) = args.headless_gui {
+        policy.gpu.headless_gui = headless_gui.clone();
+        if args.gpu_mode.is_none()
+            && policy.gpu.mode == GpuMode::None
+            && *headless_gui != HeadlessGui::None
+        {
+            policy.gpu.mode = GpuMode::Render;
+        }
     }
     if args.workspace_cwd {
         policy.workspace.primary = WorkspacePrimary::Cwd;
@@ -380,6 +421,7 @@ mod tests {
     use crate::cli::{parse_args, CliAction};
     use crate::policy::loader::{load_and_merge_policy, ConfigSource};
     use crate::policy::protected::enforce_write_protection;
+    use crate::policy::test_support::{harden_config_tree, stage_config_dir, write_config_file};
     use nix::unistd::Uid;
 
     #[test]
@@ -387,15 +429,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sys = tmp.path().join("etc");
         let usr = tmp.path().join("user");
-        std::fs::create_dir_all(sys.join("profiles")).unwrap();
+        stage_config_dir(Path::new("etc/agentwrap"), &sys);
         std::fs::create_dir_all(usr.join("profiles")).unwrap();
-        std::fs::copy("etc/agentwrap/defaults.yaml", sys.join("defaults.yaml")).unwrap();
-        for entry in std::fs::read_dir("etc/agentwrap/profiles").unwrap() {
-            let p = entry.unwrap().path();
-            if p.extension().and_then(|e| e.to_str()) == Some("yaml") {
-                std::fs::copy(&p, sys.join("profiles").join(p.file_name().unwrap())).unwrap();
-            }
-        }
 
         // Synthetic user defaults & custom profiles (host-agnostic; no dependency on examples/).
         std::fs::write(
@@ -454,6 +489,8 @@ filesystem:
 "#,
         )
         .unwrap();
+
+        harden_config_tree(&usr);
 
         let src = ConfigSource {
             system_dir: sys,
@@ -666,6 +703,8 @@ filesystem:
             sys.join("profiles/rust.yaml"),
         )
         .unwrap();
+        harden_config_tree(&sys);
+        harden_config_tree(&usr);
 
         let src = ConfigSource {
             system_dir: sys,
@@ -676,31 +715,28 @@ filesystem:
         };
 
         // Omitted extends -> rejected
-        std::fs::write(usr.join("defaults.yaml"), "schema_version: 1\n").unwrap();
+        write_config_file(&usr.join("defaults.yaml"), "schema_version: 1\n");
         assert!(load_and_merge_policy(&src, &PolicyArgs::default(), None).is_err());
 
         // extends: null -> rejected
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends: null\n",
-        )
-        .unwrap();
+        );
         assert!(load_and_merge_policy(&src, &PolicyArgs::default(), None).is_err());
 
         // Non-empty extends forgetting system:defaults -> rejected
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends: [rust]\n",
-        )
-        .unwrap();
+        );
         assert!(load_and_merge_policy(&src, &PolicyArgs::default(), None).is_err());
 
         // Explicit empty list extends: [] -> accepted (replaces system:defaults completely)
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends: []\nfilesystem:\n  paths:\n    ':workspace': read\n",
-        )
-        .unwrap();
+        );
         let pol = load_and_merge_policy(&src, &PolicyArgs::default(), None).unwrap();
         assert_eq!(pol.filesystem.paths.len(), 1);
         assert_eq!(pol.filesystem.paths.get(":workspace").unwrap().mode(), PathMode::Read);
@@ -708,11 +744,10 @@ filesystem:
         assert!(!pol.filesystem.paths.contains_key("/run"));
 
         // Explicit -system:defaults opt-out while extending other profiles -> accepted
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends:\n  - -system:defaults\n  - rust\nfilesystem:\n  paths-add:\n    ':workspace': read\n",
-        )
-        .unwrap();
+        );
         let pol_opt_out = load_and_merge_policy(&src, &PolicyArgs::default(), None).unwrap();
         assert_eq!(
             pol_opt_out.filesystem.paths.get(":workspace").unwrap().mode(),
@@ -726,25 +761,22 @@ filesystem:
         assert!(!pol_opt_out.filesystem.paths.contains_key("/run"));
 
         // Transitive conflict: -system:defaults combined with a profile that extends system:defaults -> rejected
-        std::fs::write(
-            usr.join("profiles/wraps_sys.yaml"),
+        write_config_file(
+            &usr.join("profiles/wraps_sys.yaml"),
             "schema_version: 1\nextends: system:defaults\n",
-        )
-        .unwrap();
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        );
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends: [-system:defaults, wraps_sys]\n",
-        )
-        .unwrap();
+        );
         assert!(load_and_merge_policy(&src, &PolicyArgs::default(), None).is_err());
         std::fs::remove_file(usr.join("profiles/wraps_sys.yaml")).unwrap();
 
         // Restore valid opt-out defaults.yaml for subsequent -p system:defaults bypass check
-        std::fs::write(
-            usr.join("defaults.yaml"),
+        write_config_file(
+            &usr.join("defaults.yaml"),
             "schema_version: 1\nextends: [-system:defaults, rust]\nfilesystem:\n  paths-add:\n    ':workspace': read\n",
-        )
-        .unwrap();
+        );
 
         // -p system:defaults bypasses user defaults even when user defaults uses extends: []
         let CliAction::Run { policy: sys_args, .. } =
@@ -758,7 +790,7 @@ filesystem:
         assert!(pol_sys.filesystem.paths.contains_key("/run"));
 
         // Misplaced profiles/defaults.yaml is rejected by discovery / --check.
-        std::fs::write(usr.join("profiles/defaults.yaml"), "schema_version: 1\n").unwrap();
+        write_config_file(&usr.join("profiles/defaults.yaml"), "schema_version: 1\n");
         assert!(crate::policy::loader::check_configs(&src, &PolicyArgs::default(), None, None).is_err());
     }
 
@@ -859,6 +891,7 @@ filesystem:
             "schema_version: 1\nextends: [cyc_a]\n",
         )
         .unwrap();
+        harden_config_tree(&sys);
 
         let src = ConfigSource {
             system_dir: sys,
@@ -894,8 +927,11 @@ filesystem:
 
     #[test]
     fn packaged_etc_configs_validate_standalone_and_reject_duplicate_mount_names() {
+        let staged = tempfile::tempdir().unwrap();
+        let staged_etc = staged.path().join("etc");
+        stage_config_dir(Path::new("etc/agentwrap"), &staged_etc);
         let src = ConfigSource {
-            system_dir: PathBuf::from("etc/agentwrap"),
+            system_dir: staged_etc,
             user_dir: None,
             default_home_config_dir: None,
             owner_uid: Uid::current(),
@@ -919,6 +955,7 @@ filesystem:
             "schema_version: 1\nfilesystem:\n  paths-add:\n    '/var/cache/a': { mode: cache, name: shared }\n    '/var/cache/b': { mode: cache, name: shared }\n",
         )
         .unwrap();
+        harden_config_tree(&sys);
         let dup_src = ConfigSource {
             system_dir: sys,
             user_dir: None,
@@ -948,6 +985,7 @@ filesystem:
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1040,6 +1078,7 @@ filesystem:
             "schema_version: 1\nfilesystem:\n  paths-add:\n    '~/.config': write\n",
         )
         .unwrap();
+        harden_config_tree(&sys);
 
         let src = ConfigSource {
             system_dir: sys,
@@ -1057,5 +1096,136 @@ filesystem:
             panic!("expected Check");
         };
         assert!(crate::policy::loader::check_configs(&src, &args, None, Some(&home)).is_err());
+    }
+
+    #[test]
+    fn merges_gpu_profiles_and_cli_overrides() {
+        let staged = tempfile::tempdir().unwrap();
+        let staged_etc = staged.path().join("etc");
+        let staged_examples = staged.path().join("examples");
+        stage_config_dir(Path::new("etc/agentwrap"), &staged_etc);
+        stage_config_dir(Path::new("examples"), &staged_examples);
+        let src = ConfigSource {
+            system_dir: staged_etc.clone(),
+            user_dir: None,
+            default_home_config_dir: None,
+            owner_uid: Uid::current(),
+            strict_root_defaults: false,
+        };
+
+        // Default has gpu.mode == none.
+        let base = load_and_merge_policy(&src, &PolicyArgs::default(), None).unwrap();
+        assert_eq!(base.gpu.mode, GpuMode::None);
+
+        // -p godot extends gui -> gpu, inheriting mode: render + tmpfs sizes + godot caches.
+        let CliAction::Run { policy: godot_args, .. } =
+            parse_args(["agentwrap", "-p", "godot", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let godot = load_and_merge_policy(&src, &godot_args, None).unwrap();
+        assert_eq!(godot.gpu.mode, GpuMode::Render);
+        assert_eq!(
+            godot.filesystem.paths.get("/dev/shm"),
+            Some(&PathRule::Tmpfs {
+                size: TmpfsSize::Bytes(2 * 1024 * 1024 * 1024),
+            })
+        );
+        assert_eq!(
+            godot.filesystem.paths.get("/run"),
+            Some(&PathRule::Tmpfs {
+                size: TmpfsSize::Bytes(256 * 1024 * 1024),
+            })
+        );
+        assert_eq!(
+            godot.filesystem.paths.get("~/.local/share/godot"),
+            Some(&PathRule::Cache {
+                name: crate::policy::MountName::parse("godot-data").unwrap(),
+            })
+        );
+
+        // -p blender extends gui -> gpu, adding isolated ~/.config/blender cache.
+        let CliAction::Run { policy: blender_args, .. } =
+            parse_args(["agentwrap", "-p", "blender", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let blender = load_and_merge_policy(&src, &blender_args, None).unwrap();
+        assert_eq!(blender.gpu.mode, GpuMode::Render);
+        assert_eq!(
+            blender.filesystem.paths.get("~/.config/blender"),
+            Some(&PathRule::Cache {
+                name: crate::policy::MountName::parse("blender-config").unwrap(),
+            })
+        );
+
+        // examples/profiles/gamedev.yaml composes godot + blender + python cleanly.
+        let gamedev_src = ConfigSource {
+            system_dir: staged_etc,
+            user_dir: Some(staged_examples),
+            default_home_config_dir: None,
+            owner_uid: Uid::current(),
+            strict_root_defaults: false,
+        };
+        let CliAction::Run { policy: gd_args, .. } =
+            parse_args(["agentwrap", "-p", "system:defaults", "-p", "gamedev", "/bin/true"])
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let gamedev = load_and_merge_policy(&gamedev_src, &gd_args, None).unwrap();
+        assert_eq!(gamedev.gpu.mode, GpuMode::Render);
+        assert!(gamedev.filesystem.paths.contains_key("~/.local/share/godot"));
+        assert!(gamedev.filesystem.paths.contains_key("~/.config/blender"));
+        assert!(gamedev.filesystem.paths.contains_key("/var/cache/agentwrap/pip"));
+
+        // --gpu-device implies render when gpu.mode was none; --gpu none overrides -p gpu.
+        let CliAction::Run { policy: dev_args, .. } =
+            parse_args(["agentwrap", "--gpu-device", "discrete", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let dev_pol = load_and_merge_policy(&src, &dev_args, None).unwrap();
+        assert_eq!(dev_pol.gpu.mode, GpuMode::Render);
+        assert_eq!(dev_pol.gpu.device.as_str(), "discrete");
+
+        let CliAction::Run { policy: off_args, .. } =
+            parse_args(["agentwrap", "-p", "gpu", "--gpu", "none", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let off_pol = load_and_merge_policy(&src, &off_args, None).unwrap();
+        assert_eq!(off_pol.gpu.mode, GpuMode::None);
+
+        // --headless-gui none disables auto headless GUI on -p gpu without changing gpu.mode;
+        // --headless-gui none alone does not enable GPU; custom path implies render.
+        let CliAction::Run { policy: nogui_args, .. } =
+            parse_args(["agentwrap", "-p", "gpu", "--headless-gui", "none", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let nogui_pol = load_and_merge_policy(&src, &nogui_args, None).unwrap();
+        assert_eq!(nogui_pol.gpu.mode, GpuMode::Render);
+        assert_eq!(nogui_pol.gpu.headless_gui, HeadlessGui::None);
+
+        let CliAction::Run { policy: nogui_alone, .. } =
+            parse_args(["agentwrap", "--headless-gui", "none", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let nogui_alone_pol = load_and_merge_policy(&src, &nogui_alone, None).unwrap();
+        assert_eq!(nogui_alone_pol.gpu.mode, GpuMode::None);
+
+        let CliAction::Run { policy: custom_args, .. } =
+            parse_args(["agentwrap", "--headless-gui", "/opt/my-init", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let custom_pol = load_and_merge_policy(&src, &custom_args, None).unwrap();
+        assert_eq!(custom_pol.gpu.mode, GpuMode::Render);
+        assert_eq!(
+            custom_pol.gpu.headless_gui,
+            HeadlessGui::Command(vec!["/opt/my-init".to_string()])
+        );
     }
 }

@@ -1,0 +1,8 @@
+schema_version: 1
+description: Blender headless 3D asset creation and GPU rendering
+extends: gui
+allow_from_env: true
+
+filesystem:
+  paths-add:
+    "~/.config/blender": { mode: cache, name: blender-config }

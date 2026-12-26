@@ -35,6 +35,7 @@ Shipped out of the box as system defaults and profiles (build on them via `-p` c
 - **Base:** `defaults` (`/etc/agentwrap/defaults.yaml`, root-owned mandatory system baseline)
 - **Toggles:** `ro`, `git-write`, `offline`, `deny-secrets`, `host-net` (`allow_from_env: false`)
 - **Toolchains:** `rust`, `go`, `node` (isolated npm cache; omits `~/.npmrc` by default), `python` (pip/uv/pipx), `terraform`, `playwright` (RO browser cache & `/etc/fonts`)
+- **GPU & GUI:** `gpu` (DRM render-node isolation + built-in headless Weston/Xwayland), `gui` (extends `gpu`, enlarges `/dev/shm` to `2g` and `/run` to `256m`), `godot` (extends `gui`, isolated Godot data/config caches), `blender` (extends `gui`, isolated `~/.config/blender` cache)
 - **Cloud credentials:** `aws`, `gcp`
 - **Harnesses (`allow_from_env: false`):** `pi`, `codex`, `agy`, `claude`
 
@@ -44,4 +45,5 @@ Copy and adapt into `~/.config/agentwrap/` (or a GNU Stow package such as `~/.do
 - `examples/defaults.yaml` -> `~/.config/agentwrap/defaults.yaml`: Extends `[system:defaults, rust, node, python, go, terraform, playwright]` (picking up personal overrides automatically), adds read-only `~/git`, `~/.dotfiles` (for public GNU Stow dotfiles; use per-package mounts instead if `~/.dotfiles` holds private files), and `~/.config/git/ignore`, and sets personal `PATH` order via `path-prepend` / `path-append`.
 - `node.yaml`: Extends `system:node` to add a personal `~/.npm-global` prefix via `npm_config_prefix` (keeping `~/.npmrc` unmounted to avoid registry auth-token leaks).
 - `python.yaml`: Extends `system:python` to add personal `~/.config/black` and `~/.config/pylintrc`.
+- `gamedev.yaml`: Composes `godot`, `blender`, and `python` (transitively pulling in `gui` and `gpu`) for end-to-end 3D game dev, procedural asset generation, and headless visual testing.
 - `t3code-common.yaml` / `t3code.yaml` / `t3code-dev.yaml`: Opt-in T3 Code MCP bridge and provider state. `t3code` (`~/.t3/userdata/*`) and `t3code-dev` (`~/.t3/dev/*`) both extend `t3code-common` so dev sandboxes stay isolated from production data unless both are enabled together. Intentionally kept in `examples/` (not `/etc/agentwrap/profiles/`) because bridging a sandboxed agent to T3 Code's host MCP listener is a sandbox escape unless `/mcp` is locked down (and requires host `nftables` port allowlisting).

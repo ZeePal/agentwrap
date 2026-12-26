@@ -1,0 +1,9 @@
+schema_version: 1
+description: Headless GPU-accelerated GUI environment
+extends: gpu
+allow_from_env: true
+
+filesystem:
+  paths-add:
+    "/dev/shm": { mode: tmpfs, size: 2g }
+    "/run": { mode: tmpfs, size: 256m }

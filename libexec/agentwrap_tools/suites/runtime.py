@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -40,6 +41,10 @@ _AW_VALUE_FLAGS = frozenset({
     "-e", "--env",
     "--env-file",
     "--net",
+    "--gpu",
+    "--gpu-device",
+    "--gpu-primary",
+    "--headless-gui",
 })
 _SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
 _SHELL_PREFIX_KEYWORDS = frozenset({"then", "do", "else", "!"})
@@ -430,6 +435,169 @@ def _probe_agy_sandbox(ctx: TestContext) -> None:
             )
 
 
+def _extract_hw_renderers(egl_out: str, section_header: str) -> list[str]:
+    if section_header not in egl_out:
+        return []
+    section = egl_out.split(section_header, 1)[1].split("\n\n", 1)[0]
+    renderers = [
+        line.split(":", 1)[1].strip()
+        for line in section.splitlines()
+        if "profile renderer:" in line
+    ]
+    return [
+        r for r in renderers
+        if r and not any(sw in r.lower() for sw in ("llvmpipe", "softpipe", "swrast"))
+    ]
+
+
+def _probe_gpu_and_headless_gui(ctx: TestContext, ws: Path) -> None:
+    render_node = Path("/dev/dri/renderD128")
+    if not render_node.exists():
+        ctx.rep.skipped("GPU render-node probe: host has no /dev/dri/renderD128")
+        return
+
+    # 1. Opt-out (--headless-gui none): verifies raw GPU render-node & /sys isolation without Weston.
+    gpu_iso_cmd = (
+        "set -euo pipefail; "
+        "test -c /dev/dri/renderD128; "
+        "! test -e /dev/dri/card0; "
+        "! compgen -G '/dev/dri/card*' >/dev/null; "
+        "! touch /sys/nope 2>/dev/null; "
+        "! test -e /sys/class/net; "
+        "! test -e /sys/block; "
+        "! test -e /sys/firmware; "
+        "test -L /sys/class/drm/renderD128; "
+        "test -f /sys/class/drm/renderD128/device/vendor; "
+        "test -f /sys/class/drm/renderD128/device/device; "
+        "test -L /sys/dev/char/226:128; "
+        "compgen -G '/sys/bus/pci/devices/*' >/dev/null; "
+        'test -z "${WAYLAND_DISPLAY:-}"; '
+        'test -z "${DISPLAY:-}"'
+    )
+    res_gpu = run_aw(
+        ["-p", "system:defaults", "-p", "system:gpu", "--no-env-profiles", "--net", "none",
+         "--headless-gui", "none", "/bin/bash", "-c", gpu_iso_cmd],
+        ws,
+    )
+    if res_gpu.returncode == 0:
+        ctx.rep.passed(
+            "-p gpu --headless-gui none exposes renderD128 (hides card*), seals /sys RO, skips compositor"
+        )
+    else:
+        ctx.rep.failed("-p gpu render-node / /sys isolation probe failed", res_gpu.stderr)
+
+    # 2. Custom headless_gui wrapper override (mounted RO, preserves stdin/stdout & continues command).
+    custom_wrap = ctx.tmp_root / "custom-gui-init"
+    custom_wrap.write_text(
+        "#!/bin/sh\nset -eu\nexport AW_CUSTOM_GUI=ok\nexec \"$@\"\n",
+        encoding="utf-8",
+    )
+    custom_wrap.chmod(0o755)
+    res_custom = subprocess.run(
+        [
+            "agentwrap", "-p", "system:defaults", "-p", "system:gpu", "--no-env-profiles",
+            "--net", "none", "-r", str(custom_wrap), "--headless-gui", str(custom_wrap),
+            "/bin/bash", "-c", 'printf "%s:" "$AW_CUSTOM_GUI"; cat',
+        ],
+        cwd=ws,
+        input='{"jsonrpc":"2.0","id":1}\n',
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if res_custom.returncode == 0 and res_custom.stdout == 'ok:{"jsonrpc":"2.0","id":1}\n':
+        ctx.rep.passed(
+            "--headless-gui <custom-script> runs setup hook, execs target, preserves stdin/stdout"
+        )
+    else:
+        detail = (res_custom.stdout + "\n" + res_custom.stderr).strip()
+        ctx.rep.failed("--headless-gui custom wrapper probe failed", detail)
+
+    eglinfo_bin = shutil.which("eglinfo")
+    if eglinfo_bin and os.access(render_node, os.R_OK | os.W_OK):
+        res_egl = run_aw(
+            ["-p", "system:defaults", "-p", "system:gpu", "--no-env-profiles", "--net", "none",
+             "--headless-gui", "none", eglinfo_bin, "-B"],
+            ws,
+        )
+        hw_renderers = _extract_hw_renderers(res_egl.stdout, "Surfaceless platform:")
+        if hw_renderers:
+            ctx.rep.passed(
+                f"-p gpu eglinfo -B initializes hardware EGL renderer inside sandbox ({hw_renderers[0]})"
+            )
+        else:
+            detail = (res_egl.stdout + "\n" + res_egl.stderr).strip()
+            ctx.rep.failed("-p gpu eglinfo -B did not detect hardware EGL renderer", detail)
+    elif not eglinfo_bin:
+        ctx.rep.skipped("-p gpu eglinfo probe: eglinfo not installed")
+    else:
+        ctx.rep.skipped("-p gpu eglinfo probe: current user lacks rw access to /dev/dri/renderD128")
+
+    # 3. Built-in auto headless GUI (enabled automatically by -p gui / -p gpu without external wrapper).
+    if not shutil.which("weston"):
+        ctx.rep.skipped("-p gui built-in headless-gui probe: weston not installed")
+        return
+    if not os.access(render_node, os.R_OK | os.W_OK):
+        ctx.rep.skipped("-p gui built-in headless-gui probe: current user lacks rw access to /dev/dri/renderD128")
+        return
+
+    acp_payload = '{"jsonrpc":"2.0","method":"ping","id":42}\n'
+    gui_stdio_cmd = (
+        "set -euo pipefail; "
+        'test -n "${WAYLAND_DISPLAY:-}"; '
+        'test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; '
+        'test -n "${DISPLAY:-}"; '
+        'test -S "/tmp/.X11-unix/X${DISPLAY#:}"; '
+        'if command -v dbus-daemon >/dev/null 2>&1; then '
+        '  test -n "${DBUS_SESSION_BUS_ADDRESS:-}"; '
+        '  dbus_sock="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"; '
+        '  test -S "$dbus_sock"; '
+        '  if command -v dbus-send >/dev/null 2>&1; then '
+        '    dbus-send --session --dest=org.a11y.Bus --print-reply '
+        '      /org/a11y/bus org.a11y.Bus.GetAddress >/dev/null 2>&1 || true; '
+        '  fi; '
+        'fi; '
+        "cat"
+    )
+    res_gui = subprocess.run(
+        [
+            "agentwrap", "-p", "system:defaults", "-p", "system:gui", "--no-env-profiles",
+            "--net", "none", "/bin/bash", "-c", gui_stdio_cmd,
+        ],
+        cwd=ws,
+        input=acp_payload,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if res_gui.returncode == 0 and res_gui.stdout == acp_payload and res_gui.stderr == "":
+        ctx.rep.passed(
+            "-p gui auto-starts headless Weston + isolated dbus-daemon with zero stdout/stderr pollution"
+        )
+    else:
+        detail = f"stdout={res_gui.stdout!r}\nstderr={res_gui.stderr!r}"
+        ctx.rep.failed("-p gui built-in headless-gui probe failed", detail)
+
+    if eglinfo_bin:
+        res_gui_egl = run_aw(
+            ["-p", "system:defaults", "-p", "system:gui", "--no-env-profiles", "--net", "none",
+             eglinfo_bin, "-B"],
+            ws,
+            timeout=30,
+        )
+        wl_hw = _extract_hw_renderers(res_gui_egl.stdout, "Wayland platform:")
+        x11_hw = _extract_hw_renderers(res_gui_egl.stdout, "X11 platform:")
+        if wl_hw and x11_hw:
+            ctx.rep.passed(
+                f"-p gui auto built-in compositor accelerates Wayland & X11 EGL ({wl_hw[0]})"
+            )
+        else:
+            detail = (res_gui_egl.stdout + "\n" + res_gui_egl.stderr).strip()
+            ctx.rep.failed("-p gui Wayland/X11 hardware EGL probe failed", detail)
+
+
 def run(ctx: TestContext) -> None:
     """Executes runtime compatibility and unauthenticated harness probes."""
     ctx.rep.section("runtime", "Runtime & Unauthenticated Harness Probes")
@@ -465,3 +633,4 @@ def run(ctx: TestContext) -> None:
 
     _probe_codex_sandbox(ctx)
     _probe_agy_sandbox(ctx)
+    _probe_gpu_and_headless_gui(ctx, ws)

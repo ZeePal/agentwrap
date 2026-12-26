@@ -30,11 +30,11 @@ use crate::error::{Error, Result};
 use crate::fs::symlink::pin_path_openat2;
 use crate::fs::{MountOp, MountPlan, MAX_PINNED_FDS};
 use crate::paths::{
-    compiled_netns_resolv_conf_path, current_ids, verify_root_entry, COMPILED_BWRAP_PATH,
-    COMPILED_DENY_FILE, COMPILED_EMPTY_FILE, COMPILED_NETNS_PATH, COMPILED_ROOTFS_DIR,
-    COMPILED_ROOTFS_USRMERGE_DIR,
+    compiled_netns_resolv_conf_path, current_ids, expand_tilde, verify_root_entry,
+    COMPILED_BIN_PATH, COMPILED_BWRAP_PATH, COMPILED_DENY_FILE, COMPILED_EMPTY_FILE,
+    COMPILED_NETNS_PATH, COMPILED_ROOTFS_DIR, COMPILED_ROOTFS_USRMERGE_DIR,
 };
-use crate::policy::{EntryKind, NetworkMode, Policy, TmpfsSize, WorkspacePrimary};
+use crate::policy::{EntryKind, GpuMode, HeadlessGui, NetworkMode, Policy, TmpfsSize, WorkspacePrimary};
 use crate::process::{
     reset_sigchld_default, restore_core_dump_soft_limit, wait_child_with_liveness,
 };
@@ -77,6 +77,7 @@ pub struct DryRunFormatRequest<'a> {
     pub policy: &'a Policy,
     pub bwrap_plan: &'a BwrapPlan,
     pub env_plan: &'a DryRunEnvPlan,
+    pub host_home: &'a Path,
     pub command: Option<&'a str>,
     pub command_args: &'a [String],
     pub already_in_netns: bool,
@@ -109,6 +110,13 @@ pub fn launch_bwrap(req: BwrapLaunchRequest<'_>) -> Result<i32> {
     if req.policy.network.mode == NetworkMode::Isolated {
         verify_root_entry(&compiled_netns_resolv_conf_path(), EntryKind::File)?;
     }
+    if req.policy.gpu.mode == GpuMode::Render && req.policy.gpu.headless_gui == HeadlessGui::Builtin
+    {
+        verify_root_entry(Path::new(COMPILED_BIN_PATH), EntryKind::File)?;
+    }
+
+    let (exec_program, exec_args) =
+        resolve_bwrap_command(req.policy, req.host_home, req.command, req.command_args)?;
 
     let seccomp_fd = build_seccomp_fd()?;
     let bwrap_plan = build_bwrap_plan(req.policy, req.plan, req.host_home, req.cwd);
@@ -130,8 +138,8 @@ pub fn launch_bwrap(req: BwrapLaunchRequest<'_>) -> Result<i32> {
     cmd.arg("--args")
         .arg(args_fd.as_raw_fd().to_string())
         .arg("--")
-        .arg(req.command)
-        .args(req.command_args);
+        .arg(&exec_program)
+        .args(&exec_args);
     // Pass secrets strictly via kernel envp, never via bwrap --setenv or --args.
     // Always keep PWD synchronized with the actual --chdir mountpoint.
     cmd.env_clear();
@@ -200,9 +208,11 @@ pub fn build_bwrap_plan(
         push_tmpfs(&mut args, "/dev/shm", FALLBACK_SHM_SIZE);
     }
 
+    let (uid, _) = current_ids();
     let has_explicit_run = plan.mounts.iter().any(|op| op.dest() == Path::new("/run"));
     if !has_explicit_run {
         push_tmpfs(&mut args, "/run", FALLBACK_RUN_SIZE);
+        push_sandbox_runtime_dir(&mut args, uid);
     }
 
     // 4. Synthetic top-level FHS buckets (sealed with --remount-ro in step 7).
@@ -274,6 +284,11 @@ pub fn build_bwrap_plan(
             &plan.pinned_fds,
             op,
         );
+        if op.dest() == Path::new("/run")
+            && matches!(op, MountOp::Tmpfs { .. } | MountOp::BindRw { .. })
+        {
+            push_sandbox_runtime_dir(&mut args, uid);
+        }
     }
 
     // 7. Seal every deferred traverse_only denied dir (deepest-first) and synthetic top-level
@@ -351,6 +366,47 @@ fn realize_bwrap_plan(
     Ok((payload, pinned_fds))
 }
 
+/// Resolves the command argv passed after `bwrap --args <fd> --`, prefixing the built-in or
+/// custom headless-GUI wrapper when `gpu.mode == render` and `gpu.headless_gui != none`.
+pub fn resolve_bwrap_command(
+    policy: &Policy,
+    host_home: &Path,
+    command: &str,
+    command_args: &[String],
+) -> Result<(String, Vec<String>)> {
+    let prefix = resolve_headless_gui_prefix(policy, host_home)?;
+    let Some((prog, rest)) = prefix.split_first() else {
+        return Ok((command.to_string(), command_args.to_vec()));
+    };
+    let mut args = Vec::with_capacity(rest.len() + 1 + command_args.len());
+    args.extend(rest.iter().cloned());
+    args.push(command.to_string());
+    args.extend(command_args.iter().cloned());
+    Ok((prog.clone(), args))
+}
+
+fn resolve_headless_gui_prefix(policy: &Policy, host_home: &Path) -> Result<Vec<String>> {
+    if policy.gpu.mode != GpuMode::Render {
+        return Ok(Vec::new());
+    }
+    match &policy.gpu.headless_gui {
+        HeadlessGui::None => Ok(Vec::new()),
+        HeadlessGui::Builtin => Ok(vec![
+            COMPILED_BIN_PATH.to_string(),
+            "--internal-headless-gui".to_string(),
+        ]),
+        HeadlessGui::Command(argv) => {
+            let expanded = expand_tilde(&argv[0], host_home)?
+                .to_string_lossy()
+                .into_owned();
+            let mut out = Vec::with_capacity(argv.len());
+            out.push(expanded);
+            out.extend(argv[1..].iter().cloned());
+            Ok(out)
+        }
+    }
+}
+
 /// Formats `--dry-run` output showing exact `bwrap` argv, `--args` payload, and cleared `envp`.
 pub fn format_dry_run_plan(req: &DryRunFormatRequest<'_>) -> String {
     let mut out = String::new();
@@ -381,16 +437,18 @@ pub fn format_dry_run_plan(req: &DryRunFormatRequest<'_>) -> String {
     }
 
     let _ = write!(out, "{COMPILED_BWRAP_PATH} --args <MEMFD:agentwrap-bwrap-args> -- ");
+    let prefix = resolve_headless_gui_prefix(req.policy, req.host_home).unwrap_or_default();
+    let mut parts: Vec<String> = prefix.iter().map(|t| shell_quote(t)).collect();
     match req.command {
         Some(cmd) => {
-            out.push_str(&shell_quote(cmd));
+            parts.push(shell_quote(cmd));
             for arg in req.command_args {
-                out.push(' ');
-                out.push_str(&shell_quote(arg));
+                parts.push(shell_quote(arg));
             }
         }
-        None => out.push_str("<COMMAND>"),
+        None => parts.push("<COMMAND>".to_string()),
     }
+    out.push_str(&parts.join(" "));
     out.push_str("\n\n");
 
     out.push_str("# --args payload (<MEMFD:agentwrap-bwrap-args>, NUL-separated)\n");
@@ -452,7 +510,8 @@ fn literal_flag(arg: &BwrapArg) -> Option<&str> {
 
 fn bwrap_flag_arity(flag: &str) -> usize {
     match flag {
-        "--ro-bind" | "--bind" | "--dev-bind" | "--ro-bind-fd" | "--bind-fd" | "--ro-bind-data" => 2,
+        "--ro-bind" | "--bind" | "--dev-bind" | "--ro-bind-fd" | "--bind-fd" | "--ro-bind-data"
+        | "--symlink" => 2,
         "--proc" | "--dev" | "--tmpfs" | "--dir" | "--remount-ro" | "--cap-drop" | "--seccomp"
         | "--chdir" | "--size" | "--perms" => 1,
         _ => 0,
@@ -682,6 +741,11 @@ fn append_mount_op<'a>(
             push_lit(args, source);
             push_lit(args, dest);
         }
+        MountOp::Symlink { target, dest } => {
+            push_lit(args, "--symlink");
+            push_lit(args, target);
+            push_lit(args, dest);
+        }
         MountOp::DenyFile { dest } => {
             push_lit(args, "--ro-bind");
             push_lit(args, COMPILED_DENY_FILE);
@@ -771,6 +835,17 @@ fn choose_chdir_target(cwd: &Path, plan: &MountPlan, host_home: &Path) -> PathBu
     }
 }
 
+fn push_sandbox_runtime_dir(args: &mut Vec<BwrapArg>, uid: Uid) {
+    push_lit(args, "--perms");
+    push_lit(args, "0755");
+    push_lit(args, "--dir");
+    push_lit(args, "/run/user");
+    push_lit(args, "--perms");
+    push_lit(args, "0700");
+    push_lit(args, "--dir");
+    push_lit(args, format!("/run/user/{}", uid.as_raw()));
+}
+
 fn push_tmpfs(args: &mut Vec<BwrapArg>, dest: impl AsRef<OsStr>, size: &str) {
     push_lit(args, "--size");
     push_lit(args, size);
@@ -852,7 +927,7 @@ mod tests {
     #[test]
     fn formats_dry_run_plan_with_bwrap_args_and_envp() {
         use crate::policy::{
-            EnvironmentConfig, FilesystemConfig, NetworkConfig, WorkspaceConfig,
+            EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig, WorkspaceConfig,
         };
 
         let policy = Policy {
@@ -867,6 +942,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec!["/usr/bin".to_string()],
                 env_files: vec![],
@@ -890,6 +966,7 @@ mod tests {
                 },
             ],
             pinned_fds: BTreeMap::new(),
+            gpu_primary_env: BTreeMap::new(),
             live_guards: None,
         };
         let bwrap_plan = build_bwrap_plan(&policy, &mount_plan, &home, &ws);
@@ -906,6 +983,7 @@ mod tests {
             policy: &policy,
             bwrap_plan: &bwrap_plan,
             env_plan: &env_plan,
+            host_home: &home,
             command: Some("/usr/bin/pi"),
             command_args: &["-p".to_string(), "hello world".to_string()],
             already_in_netns: false,
@@ -924,10 +1002,12 @@ mod tests {
         assert!(rendered.contains("HOME=<PASSTHROUGH>"));
         assert!(rendered.contains("<ENV_FILE:/home/alice/repo/.env>"));
         assert!(rendered.contains("# - dropped (overrides env_files): SECRET"));
-        // Omitting /run from mounts falls back to bounded tmpfs.
+        // Omitting /run from mounts falls back to bounded tmpfs and creates 0700 /run/user/<uid>.
+        let uid = current_ids().0.as_raw();
         assert!(rendered.contains("--size 67108864 --tmpfs /run"));
+        assert!(rendered.contains(&format!("--perms 0700 --dir /run/user/{uid}")));
 
-        // Explicit /run mount (e.g. mode: ephemeral from defaults.yaml) suppresses fallback tmpfs.
+        // Explicit /run mount suppresses fallback tmpfs and creates 0700 /run/user/<uid> after /run.
         let mut mount_plan_with_run = mount_plan;
         mount_plan_with_run.mounts.insert(
             0,
@@ -941,6 +1021,7 @@ mod tests {
             policy: &policy,
             bwrap_plan: &bwrap_with_run,
             env_plan: &env_plan,
+            host_home: &home,
             command: Some("/usr/bin/pi"),
             command_args: &[],
             already_in_netns: false,
@@ -948,13 +1029,19 @@ mod tests {
             primary_workspace_omitted: false,
         });
         assert!(!rendered_with_run.contains("--tmpfs /run"));
-        assert!(rendered_with_run.contains("--bind-fd <OPENAT2:/tmp/agentwrap/1000/session-x/run> /run"));
+        let run_pos = rendered_with_run
+            .find("--bind-fd <OPENAT2:/tmp/agentwrap/1000/session-x/run> /run")
+            .unwrap();
+        let xdg_pos = rendered_with_run
+            .find(&format!("--perms 0700 --dir /run/user/{uid}"))
+            .unwrap();
+        assert!(run_pos < xdg_pos);
     }
 
     #[test]
     fn defers_remount_ro_for_traverse_only_denied_dir_until_after_children() {
         use crate::policy::{
-            EnvironmentConfig, FilesystemConfig, NetworkConfig, WorkspaceConfig,
+            EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig, WorkspaceConfig,
         };
 
         let policy = Policy {
@@ -969,6 +1056,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1000,8 +1088,13 @@ mod tests {
                     source: PathBuf::from("/dev/net/tun"),
                     dest: PathBuf::from("/dev/net/tun"),
                 },
+                MountOp::Symlink {
+                    target: PathBuf::from("../../devices/pci0000:00/0000:00:02.0/drm/renderD128"),
+                    dest: PathBuf::from("/sys/class/drm/renderD128"),
+                },
             ],
             pinned_fds: BTreeMap::new(),
+            gpu_primary_env: BTreeMap::new(),
             live_guards: None,
         };
 
@@ -1015,6 +1108,7 @@ mod tests {
             policy: &policy,
             bwrap_plan: &bwrap_plan,
             env_plan: &env_plan,
+            host_home: &home,
             command: Some("/bin/true"),
             command_args: &[],
             already_in_netns: false,
@@ -1033,6 +1127,9 @@ mod tests {
             .expect("missing deferred remount-ro");
         assert!(tmpfs_pos < child_pos && child_pos < remount_pos);
         assert!(rendered.contains("--dev-bind /dev/net/tun /dev/net/tun\n"));
+        assert!(rendered.contains(
+            "--symlink ../../devices/pci0000:00/0000:00:02.0/drm/renderD128 /sys/class/drm/renderD128\n"
+        ));
     }
 
     #[test]
@@ -1051,6 +1148,7 @@ mod tests {
                 },
             ],
             pinned_fds: BTreeMap::new(),
+            gpu_primary_env: BTreeMap::new(),
             live_guards: None,
         };
         assert_eq!(
@@ -1064,6 +1162,69 @@ mod tests {
         assert_eq!(
             choose_chdir_target(Path::new("/home/alice/repo/sub"), &plan, &home),
             PathBuf::from("/home/alice/repo/sub")
+        );
+    }
+
+    #[test]
+    fn resolve_bwrap_command_wraps_gpu_render_with_builtin_none_or_custom_headless_gui() {
+        use crate::policy::{
+            EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig, WorkspaceConfig,
+        };
+
+        let mut policy = Policy {
+            workspace: WorkspaceConfig {
+                primary: WorkspacePrimary::Cwd,
+                additional: vec![],
+            },
+            filesystem: FilesystemConfig {
+                glob_scan: crate::policy::GlobScanConfig::default(),
+                paths: BTreeMap::new(),
+            },
+            network: NetworkConfig {
+                mode: NetworkMode::None,
+            },
+            gpu: GpuConfig::default(),
+            environment: EnvironmentConfig {
+                path: vec![],
+                env_files: vec![],
+                variables: BTreeMap::new(),
+                commands: BTreeMap::new(),
+            },
+            protected_config_dirs: vec![],
+        };
+        let home = Path::new("/home/alice");
+        let cmd_args = vec!["--acp".to_string(), "--stdio".to_string()];
+
+        // gpu.mode == none -> direct command (headless_gui stays inert).
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, "/usr/bin/agy");
+        assert_eq!(args, cmd_args);
+
+        // gpu.mode == render + default headless_gui (builtin) -> wraps with COMPILED_BIN_PATH --internal-headless-gui.
+        policy.gpu.mode = GpuMode::Render;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, COMPILED_BIN_PATH);
+        assert_eq!(
+            args,
+            vec!["--internal-headless-gui", "/usr/bin/agy", "--acp", "--stdio"]
+        );
+
+        // headless_gui: none -> opt-out runs target directly.
+        policy.gpu.headless_gui = HeadlessGui::None;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, "/usr/bin/agy");
+        assert_eq!(args, cmd_args);
+
+        // Custom wrapper expands leading ~/ and prefixes target argv cleanly.
+        policy.gpu.headless_gui = HeadlessGui::Command(vec![
+            "~/.local/bin/my-gui-init".to_string(),
+            "--xwayland".to_string(),
+        ]);
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, "/home/alice/.local/bin/my-gui-init");
+        assert_eq!(
+            args,
+            vec!["--xwayland", "/usr/bin/agy", "--acp", "--stdio"]
         );
     }
 }

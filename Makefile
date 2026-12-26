@@ -24,8 +24,8 @@ AGENTWRAP_NETNS_PATH := /run/netns/agentwrap
 AGENTWRAP_BWRAP_PATH ?= /usr/bin/bwrap
 AGENTWRAP_SUDO_PATH ?= /usr/bin/sudo
 
-ROOTFS_FHS_DIRS := usr lib lib64 bin sbin proc dev tmp run etc home opt var srv mnt media
-ROOTFS_USRMERGE_DIRS := usr proc dev tmp run etc home opt var srv mnt media
+ROOTFS_FHS_DIRS := usr lib lib64 bin sbin proc sys dev tmp run etc home opt var srv mnt media
+ROOTFS_USRMERGE_DIRS := usr proc sys dev tmp run etc home opt var srv mnt media
 ROOTFS_USRMERGE_LINKS := lib lib64 bin sbin
 PY_MODULES := __init__.py ui.py conf.py check.py setup.py test_runner.py
 PY_SUITES := __init__.py fs.py net.py hardening.py secrets.py runtime.py live.py
@@ -39,6 +39,7 @@ all: build
 .PHONY: build
 build:
 	AGENTWRAP_PREFIX="$(PREFIX)" \
+	AGENTWRAP_BIN_PATH="$(BINDIR)/agentwrap" \
 	AGENTWRAP_ROOT_HELPER_PATH="$(AGENTWRAP_ROOT_HELPER_PATH)" \
 	AGENTWRAP_ROOTFS_DIR="$(AGENTWRAP_ROOTFS_DIR)" \
 	AGENTWRAP_ROOTFS_USRMERGE_DIR="$(AGENTWRAP_ROOTFS_USRMERGE_DIR)" \
@@ -66,7 +67,7 @@ check-scripts:
 	trap 'rm -f "$$tmp_root" "$$tmp_reset"' EXIT; \
 	sed -e 's|@BINDIR@|$(BINDIR)|g' libexec/agentwrap-root.in > "$$tmp_root"; \
 	sed -e 's|@LIBEXECDIR@|$(LIBEXECDIR)|g' libexec/agentwrap-netns-reset.in > "$$tmp_reset"; \
-	shellcheck -s sh "$$tmp_root" examples/wrappers/aw examples/wrappers/pi examples/wrappers/codex examples/wrappers/agy examples/wrappers/claude; \
+	shellcheck -s sh "$$tmp_root" examples/wrappers/aw examples/wrappers/pi examples/wrappers/codex examples/wrappers/agy examples/wrappers/claude examples/wrappers/headless-gui; \
 	shellcheck -s bash libexec/agentwrap-netns-init "$$tmp_reset" packaging/build-deb.sh tests/vm/lib.sh tests/vm/build-vm tests/vm/vm-ctl tests/vm/vm_exec
 
 .PHONY: check-python
@@ -137,6 +138,7 @@ install: build
 	install -m 0755 examples/wrappers/codex "$(DESTDIR)$(DATADIR)/agentwrap/templates/wrappers/codex"
 	install -m 0755 examples/wrappers/agy "$(DESTDIR)$(DATADIR)/agentwrap/templates/wrappers/agy"
 	install -m 0755 examples/wrappers/claude "$(DESTDIR)$(DATADIR)/agentwrap/templates/wrappers/claude"
+	install -m 0755 examples/wrappers/headless-gui "$(DESTDIR)$(DATADIR)/agentwrap/templates/wrappers/headless-gui"
 
 	# System configs under /etc/agentwrap (never clobber existing admin configs on manual upgrade)
 	install -d -m 0755 "$(DESTDIR)$(SYSCONFDIR)/agentwrap/profiles"

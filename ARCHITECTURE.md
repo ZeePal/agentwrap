@@ -94,7 +94,8 @@ Dedicated `table inet agentwrap` and `table ip agentwrap_nat` coexist cleanly wi
 
 ## Key Design Decisions
 
-- **Synthetic rootfs, never host `/`:** `/` is a static root-owned FHS skeleton (`rootfs` or `rootfs-usrmerge`); `/home`, `/etc`, and targeted top-level buckets are synthetic `--tmpfs` mounts sealed read-only with `--remount-ro` after child mounts (`src/bwrap.rs`).
+- **Synthetic rootfs, never host `/`:** `/` is a static root-owned FHS skeleton (`rootfs` or `rootfs-usrmerge`); `/home`, `/etc`, `/sys` (when GPU isolation is enabled), and targeted top-level buckets are synthetic `--tmpfs` mounts sealed read-only with `--remount-ro` after child mounts (`src/bwrap.rs`).
+- **Opt-in GPU render-node isolation & built-in headless GUI:** Pure-Rust `/dev/dri/renderD*` + `/sys` PCI discovery exposes only selected render nodes and minimal RO-sealed `/sys` subtrees (`src/gpu.rs`), paired with a sandbox-private `0700` `XDG_RUNTIME_DIR` inside `/run` tmpfs and a built-in Rust Weston/Xwayland/D-Bus entrypoint (`src/headless_gui.rs`) enabled automatically when `gpu.mode: render` (opt-out via `gpu.headless_gui: none` or custom wrapper script).
 - **Secrets in kernel `envp` only:** `bwrap` receives mounts via `--args <memfd>` and environment via inherited `envp` (`Command::env_clear().envs(...)`), never `--setenv` (`src/bwrap.rs`).
 - **Fail-closed filesystem & workspace checks:** Pure-Rust upward `.git` walk (never invokes `git` or trusts `.git/config`), symlink checks + `openat2` FD pinning, writable ancestor pinning, and ref-counted stub cleanup (`src/workspace.rs`, `src/fs/`).
 - **Zero-dependency compact seccomp BPF:** Compiles a balanced range-BST classic BPF allowlist (~95 instructions) directly into a `memfd` (`src/seccomp.rs`).
@@ -108,8 +109,8 @@ Dedicated `table inet agentwrap` and `table ip agentwrap_nat` coexist cleanly wi
 | Policy engine | [src/policy/](./src/policy/) | Strict YAML parser, DAG merge, write-protection guard, `--show` renderer |
 | Workspace & env | [src/workspace.rs](./src/workspace.rs), [src/env.rs](./src/env.rs) | Safe `.git`/worktree discovery, host `commands`, `env_files`, `file` vars |
 | Netns & handoff | [src/netns.rs](./src/netns.rs), [src/handoff.rs](./src/handoff.rs) | `nsfs` inode verification, `AF_UNIX` + `SO_PEERCRED` Phase 1/2 transfer |
-| Filesystem planner | [src/fs/](./src/fs/) | Glob walk, symlink/TOCTTOU checks, `openat2` pinning, ref-counted stubs |
-| Sandbox launch | [src/bwrap.rs](./src/bwrap.rs), [src/seccomp.rs](./src/seccomp.rs), [src/process.rs](./src/process.rs) | Synthetic rootfs layout, `--args` memfd, range-BST seccomp BPF, signal/liveness handling |
+| Filesystem planner | [src/fs/](./src/fs/), [src/gpu.rs](./src/gpu.rs) | Glob walk, symlink/TOCTTOU checks, `openat2` pinning, GPU render-node discovery, ref-counted stubs |
+| Sandbox launch | [src/bwrap.rs](./src/bwrap.rs), [src/seccomp.rs](./src/seccomp.rs), [src/headless_gui.rs](./src/headless_gui.rs), [src/process.rs](./src/process.rs) | Synthetic rootfs layout, `--args` memfd, range-BST seccomp BPF, built-in headless Weston supervisor, signal/liveness handling |
 | Privileged glue | [libexec/agentwrap-root.in](./libexec/agentwrap-root.in), [libexec/agentwrap-netns-init](./libexec/agentwrap-netns-init) | Minimal `sh` netns + priv-drop wrapper; idempotent netns/veth/sysctl init |
 | Host tools | [libexec/agentwrap_tools/](./libexec/agentwrap_tools/) | Stdlib Python `agentwrap-setup`, `agentwrap-check`, and `agentwrap-test` suites |
 | Profiles & templates | [etc/agentwrap/](./etc/agentwrap/), [templates/](./templates/) | Packaged defaults/profiles, `nftables`, `sudoers`, `systemd`, `apparmor` |

@@ -8,6 +8,7 @@ use nix::unistd::{Gid, Uid, User};
 use crate::error::{Error, Result};
 use crate::policy::EntryKind;
 
+pub const COMPILED_BIN_PATH: &str = env!("AGENTWRAP_COMPILED_BIN_PATH");
 pub const COMPILED_ROOT_HELPER_PATH: &str = env!("AGENTWRAP_COMPILED_ROOT_HELPER_PATH");
 pub const COMPILED_ROOTFS_DIR: &str = env!("AGENTWRAP_COMPILED_ROOTFS_DIR");
 pub const COMPILED_ROOTFS_USRMERGE_DIR: &str = env!("AGENTWRAP_COMPILED_ROOTFS_USRMERGE_DIR");

@@ -2,8 +2,9 @@ use std::fmt::Write;
 
 use crate::policy::loader::{ConfigOrigin, PolicyProvenance, ProfileTraceNode};
 use crate::policy::{
-    is_glob_pattern, CommandExec, CommandFormat, CommandSpec, EntryKind, EnvVarSpec,
-    MissingPolicy, PathRule, Policy, TmpfsSize, WorkspacePrimary, WriteMissing,
+    is_glob_pattern, CommandExec, CommandFormat, CommandSpec, EntryKind, EnvVarSpec, GpuConfig,
+    GpuDeviceSelector, GpuMissing, GpuPrimarySelector, HeadlessGui, MissingPolicy, PathRule,
+    Policy, TmpfsSize, WorkspacePrimary, WriteMissing,
 };
 
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -31,6 +32,7 @@ pub fn render_policy_yaml(
     write_workspace_section(&mut out, policy, mode);
     write_filesystem_section(&mut out, policy, mode);
     write_network_section(&mut out, policy);
+    write_gpu_section(&mut out, policy, mode);
     write_environment_section(&mut out, policy, mode);
     out
 }
@@ -277,6 +279,36 @@ fn entry_kind_str(kind: EntryKind) -> &'static str {
 fn write_network_section(out: &mut String, policy: &Policy) {
     out.push_str("\nnetwork:\n");
     let _ = writeln!(out, "  mode: {}", policy.network.mode.as_str());
+}
+
+fn write_gpu_section(out: &mut String, policy: &Policy, mode: RenderMode) {
+    if mode == RenderMode::Compact && policy.gpu == GpuConfig::default() {
+        return;
+    }
+    out.push_str("\ngpu:\n");
+    let _ = writeln!(out, "  mode: {}", policy.gpu.mode.as_str());
+    if mode == RenderMode::Full || policy.gpu.device != GpuDeviceSelector::All {
+        let _ = writeln!(out, "  device: {}", yaml_scalar(policy.gpu.device.as_str()));
+    }
+    if mode == RenderMode::Full || policy.gpu.primary != GpuPrimarySelector::Auto {
+        let _ = writeln!(out, "  primary: {}", yaml_scalar(policy.gpu.primary.as_str()));
+    }
+    if mode == RenderMode::Full || policy.gpu.if_missing != GpuMissing::Skip {
+        let _ = writeln!(out, "  if_missing: {}", policy.gpu.if_missing.as_str());
+    }
+    if mode == RenderMode::Full || policy.gpu.headless_gui != HeadlessGui::Builtin {
+        match &policy.gpu.headless_gui {
+            HeadlessGui::Builtin => out.push_str("  headless_gui: builtin\n"),
+            HeadlessGui::None => out.push_str("  headless_gui: none\n"),
+            HeadlessGui::Command(argv) if argv.len() == 1 => {
+                let _ = writeln!(out, "  headless_gui: {}", yaml_scalar(&argv[0]));
+            }
+            HeadlessGui::Command(argv) => {
+                let items: Vec<String> = argv.iter().map(|a| yaml_flow_scalar(a)).collect();
+                let _ = writeln!(out, "  headless_gui: [{}]", items.join(", "));
+            }
+        }
+    }
 }
 
 fn write_environment_section(out: &mut String, policy: &Policy, mode: RenderMode) {
@@ -564,18 +596,13 @@ mod tests {
 
     #[test]
     fn roundtrips_packaged_profiles_and_user_overrides() {
+        use crate::policy::test_support::{harden_config_tree, stage_config_dir};
+
         let tmp = tempfile::tempdir().unwrap();
         let sys = tmp.path().join("etc");
         let usr = tmp.path().join("user");
-        std::fs::create_dir_all(sys.join("profiles")).unwrap();
+        stage_config_dir(std::path::Path::new("etc/agentwrap"), &sys);
         std::fs::create_dir_all(usr.join("profiles")).unwrap();
-        std::fs::copy("etc/agentwrap/defaults.yaml", sys.join("defaults.yaml")).unwrap();
-        for entry in std::fs::read_dir("etc/agentwrap/profiles").unwrap() {
-            let p = entry.unwrap().path();
-            if p.extension().and_then(|e| e.to_str()) == Some("yaml") {
-                std::fs::copy(&p, sys.join("profiles").join(p.file_name().unwrap())).unwrap();
-            }
-        }
         std::fs::write(
             usr.join("defaults.yaml"),
             "schema_version: 1\nextends: [system:defaults, node]\n",
@@ -586,6 +613,7 @@ mod tests {
             "schema_version: 1\nextends: system:node\nenvironment:\n  path-append: [~/tools/bin]\n",
         )
         .unwrap();
+        harden_config_tree(&usr);
 
         let src = ConfigSource {
             system_dir: sys,
@@ -761,6 +789,16 @@ mod tests {
             },
             network: NetworkConfig {
                 mode: NetworkMode::Host,
+            },
+            gpu: GpuConfig {
+                mode: crate::policy::GpuMode::Render,
+                device: GpuDeviceSelector::parse("0000:01:00.0").unwrap(),
+                primary: GpuPrimarySelector::parse("discrete").unwrap(),
+                if_missing: GpuMissing::Error,
+                headless_gui: HeadlessGui::Command(vec![
+                    "~/.local/bin/my-gui-init".to_string(),
+                    "--flag".to_string(),
+                ]),
             },
             environment: EnvironmentConfig {
                 path: vec!["~".to_string(), "/usr/bin".to_string()],

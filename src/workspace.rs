@@ -516,6 +516,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: crate::policy::GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],

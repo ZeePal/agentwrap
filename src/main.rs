@@ -12,7 +12,9 @@ use agentwrap::cli::{
 use agentwrap::env::{plan_dry_run_env, resolve_sandbox_env, CommandCache};
 use agentwrap::error::{Error, Result, EXIT_OK};
 use agentwrap::fs::{build_mount_plan, MountPlanRequest, PlanMode};
+use agentwrap::gpu::resolve_gpu_plan;
 use agentwrap::handoff::{receive_phase2_handoff, run_phase1_handoff, Phase2Handoff};
+use agentwrap::headless_gui::run_internal_headless_gui;
 use agentwrap::netns::is_in_netns;
 use agentwrap::paths::{
     ensure_user_runtime_dir, env_abs_path, print_compiled_paths, resolve_host_home,
@@ -45,16 +47,23 @@ fn main() -> ExitCode {
 fn run() -> Result<i32> {
     // Reset SIGCHLD so an inherited SIG_IGN never auto-reaps child processes (breaking waitpid).
     reset_sigchld_default()?;
-    // Disable core dumps on agentwrap while preserving rlim_max so bwrap pre_exec can restore
+
+    let action = parse_args(std::env::args())?;
+    if let CliAction::InternalHeadlessGui(command) = action {
+        return run_internal_headless_gui(command);
+    }
+
+    // Disable core dumps on host agentwrap while preserving rlim_max so bwrap pre_exec can restore
     // caller's soft RLIMIT_CORE for inner sandbox processes.
     let orig_core_rlim_cur = disable_core_dumps()?;
 
-    match parse_args(std::env::args())? {
+    match action {
         CliAction::Run { policy, command } => {
             harden_process_dumpable()?;
             run_phase1(*policy, command, orig_core_rlim_cur)
         }
         CliAction::HandoffPhase2(handoff_id) => run_phase2(&handoff_id),
+        CliAction::InternalHeadlessGui(_) => unreachable!("handled above"),
 
         CliAction::DryRun { policy, command } => {
             harden_process_dumpable()?;
@@ -207,6 +216,8 @@ fn run_dry_run(args: PolicyArgs, command: Option<CommandInvocation>) -> Result<i
         workspaces.primary_root.as_deref(),
         &bwrap_plan.chdir_target,
         &ctx.host_home,
+        ctx.uid,
+        &mount_plan.gpu_primary_env,
     )?;
     let already_in_netns = ctx.policy.network.mode == NetworkMode::Isolated
         && is_in_netns(Path::new(COMPILED_NETNS_PATH), false).unwrap_or(false);
@@ -220,6 +231,7 @@ fn run_dry_run(args: PolicyArgs, command: Option<CommandInvocation>) -> Result<i
             policy: &ctx.policy,
             bwrap_plan: &bwrap_plan,
             env_plan: &env_plan,
+            host_home: &ctx.host_home,
             command: prog,
             command_args: prog_args,
             already_in_netns,
@@ -239,11 +251,14 @@ fn run_phase1(
 
     let mut cmd_cache = CommandCache::default();
     let workspaces = resolve_workspaces(&ctx.policy, &ctx.canon_cwd, &ctx.host_home, &mut cmd_cache)?;
+    let gpu_plan = resolve_gpu_plan(&ctx.policy.gpu)?;
     let final_sandbox_env = resolve_sandbox_env(
         &ctx.policy,
         workspaces.primary_root.as_deref(),
         &ctx.canon_cwd,
         &ctx.host_home,
+        ctx.uid,
+        &gpu_plan.primary_env,
         &mut cmd_cache,
     )?;
     drop(cmd_cache);

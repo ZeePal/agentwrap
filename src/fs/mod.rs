@@ -17,6 +17,7 @@ use crate::fs::symlink::{
     fstat_fd, pin_path_openat2, try_pin_path_openat2, verify_pin_under_parent,
     verify_rule_symlink_safety_cached, LstatCache,
 };
+use crate::gpu::resolve_gpu_plan;
 use crate::paths::{
     cache_mount_path, ensure_user_cache_mount_dir, expand_tilde, is_path_covering,
     normalize_lexical, verify_private_user_dir_stat, EphemeralGuard, HOST_TMP_ROOT,
@@ -30,7 +31,7 @@ use crate::workspace::ResolvedWorkspaces;
 
 /// Top-level FHS buckets present in the static `$(PREFIX)/share/agentwrap/rootfs` skeleton
 /// that can be mounted as synthetic `--tmpfs` buckets and sealed with `--remount-ro`.
-const SYNTHETIC_BUCKETS: &[&str] = &["/home", "/etc", "/opt", "/var", "/srv", "/mnt", "/media"];
+const SYNTHETIC_BUCKETS: &[&str] = &["/sys", "/home", "/etc", "/opt", "/var", "/srv", "/mnt", "/media"];
 
 /// Maximum pinned `openat2` FDs kept open for `--bind-fd` / `--ro-bind-fd` to stay well below RLIMIT_NOFILE.
 pub const MAX_PINNED_FDS: usize = 256;
@@ -41,6 +42,7 @@ pub enum MountOp {
     BindRw { source: PathBuf, dest: PathBuf },
     BindRo { source: PathBuf, dest: PathBuf },
     BindDev { source: PathBuf, dest: PathBuf },
+    Symlink { target: PathBuf, dest: PathBuf },
     DenyFile { dest: PathBuf },
     EmptyFileRo { dest: PathBuf },
     DenyDir { dest: PathBuf, traverse_only: bool },
@@ -54,6 +56,7 @@ impl MountOp {
             Self::BindRw { dest, .. }
             | Self::BindRo { dest, .. }
             | Self::BindDev { dest, .. }
+            | Self::Symlink { dest, .. }
             | Self::DenyFile { dest }
             | Self::EmptyFileRo { dest }
             | Self::DenyDir { dest, .. }
@@ -85,6 +88,7 @@ pub struct MountPlan {
     pub synthetic_buckets: Vec<PathBuf>,
     pub mounts: Vec<MountOp>,
     pub pinned_fds: BTreeMap<PathBuf, OwnedFd>,
+    pub gpu_primary_env: BTreeMap<String, String>,
     pub live_guards: Option<LiveGuards>,
 }
 
@@ -254,6 +258,33 @@ pub fn build_mount_plan(req: &MountPlanRequest<'_>) -> Result<MountPlan> {
         }
     }
 
+    // Resolve opt-in hardware GPU render-node mounts and minimal /sys + /etc ICD entries.
+    let gpu_plan = resolve_gpu_plan(&policy.gpu)?;
+    if !gpu_plan.mounts.is_empty() {
+        let existing_dests: BTreeSet<PathBuf> =
+            mounts.iter().map(|m| m.dest().to_path_buf()).collect();
+        for op in gpu_plan.mounts {
+            if existing_dests.contains(op.dest()) {
+                continue;
+            }
+            if is_live {
+                if let MountOp::BindRo {
+                    ref source,
+                    ref dest,
+                } = op
+                {
+                    if pinned_fds.len() < MAX_PINNED_FDS {
+                        pinned_fds.insert(dest.clone(), pin_path_openat2(source)?);
+                    }
+                }
+            }
+            if matches!(op, MountOp::BindRo { .. }) {
+                mounted_rw_or_ro_dests.push(op.dest().to_path_buf());
+            }
+            mounts.push(op);
+        }
+    }
+
     // Upgrade denied directories that have explicitly mounted read/write descendants to perms 111.
     for op in &mut mounts {
         if let MountOp::DenyDir {
@@ -296,6 +327,7 @@ pub fn build_mount_plan(req: &MountPlanRequest<'_>) -> Result<MountPlan> {
         synthetic_buckets,
         mounts,
         pinned_fds,
+        gpu_primary_env: gpu_plan.primary_env,
         live_guards,
     })
 }
@@ -963,8 +995,8 @@ fn top_level_dir(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::policy::{
-        EnvironmentConfig, FilesystemConfig, IfMissing, NetworkConfig, NetworkMode, PathMode,
-        PathRuleInput, WorkspaceConfig, WorkspacePrimary,
+        EnvironmentConfig, FilesystemConfig, GpuConfig, IfMissing, NetworkConfig, NetworkMode,
+        PathMode, PathRuleInput, WorkspaceConfig, WorkspacePrimary,
     };
     use crate::workspace::WorkspaceRoot;
 
@@ -998,6 +1030,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1054,6 +1087,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Git, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths: ro_paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1112,6 +1146,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1204,6 +1239,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1249,6 +1285,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1305,6 +1342,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1376,6 +1414,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1453,6 +1492,7 @@ mod tests {
             workspace: WorkspaceConfig { primary: WorkspacePrimary::Cwd, additional: vec![] },
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1549,6 +1589,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1602,6 +1643,7 @@ mod tests {
             network: NetworkConfig {
                 mode: NetworkMode::None,
             },
+            gpu: GpuConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],

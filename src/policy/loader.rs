@@ -229,6 +229,18 @@ fn describe_cli_overrides(args: &PolicyArgs) -> Vec<String> {
     if let Some(mode) = args.net_mode {
         out.push(format!("--net {}", mode.as_str()));
     }
+    if let Some(mode) = args.gpu_mode {
+        out.push(format!("--gpu {}", mode.as_str()));
+    }
+    if let Some(ref device) = args.gpu_device {
+        out.push(format!("--gpu-device {device}"));
+    }
+    if let Some(ref primary) = args.gpu_primary {
+        out.push(format!("--gpu-primary {primary}"));
+    }
+    if let Some(ref headless_gui) = args.headless_gui {
+        out.push(format!("--headless-gui {}", headless_gui.describe_cli()));
+    }
     if args.workspace_cwd {
         out.push("--cwd".to_string());
     }
@@ -273,6 +285,10 @@ pub fn check_configs(
     let has_selection = !args.profiles.is_empty()
         || !args.overrides.is_empty()
         || args.net_mode.is_some()
+        || args.gpu_mode.is_some()
+        || args.gpu_device.is_some()
+        || args.gpu_primary.is_some()
+        || args.headless_gui.is_some()
         || args.workspace_cwd
         || (!args.no_env_profiles && env_profiles_raw.is_some_and(|v| !v.is_empty()));
 

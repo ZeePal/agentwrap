@@ -1,0 +1,9 @@
+schema_version: 1
+description: Game development stack (Godot, Blender, Python tooling, headless GPU/GUI)
+# Composes packaged tool profiles for end-to-end 3D game dev & automated visual testing.
+# Add `rust` (for GDExtension) or `node` (for web tooling) if your project uses them.
+extends:
+  - godot
+  - blender
+  - python
+allow_from_env: true

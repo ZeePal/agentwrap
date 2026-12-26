@@ -18,7 +18,7 @@ from agentwrap_tools.ui import Reporter
 
 _ALLOWED_FHS_DIRS = frozenset(
     {
-        "usr", "lib", "lib64", "bin", "sbin", "proc", "dev", "tmp",
+        "usr", "lib", "lib64", "bin", "sbin", "proc", "sys", "dev", "tmp",
         "run", "etc", "home", "opt", "var", "srv", "mnt", "media",
     }
 )

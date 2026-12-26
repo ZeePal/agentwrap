@@ -2,6 +2,7 @@ use std::env;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=AGENTWRAP_PREFIX");
+    println!("cargo:rerun-if-env-changed=AGENTWRAP_BIN_PATH");
     println!("cargo:rerun-if-env-changed=AGENTWRAP_ROOT_HELPER_PATH");
     println!("cargo:rerun-if-env-changed=AGENTWRAP_ROOTFS_DIR");
     println!("cargo:rerun-if-env-changed=AGENTWRAP_ROOTFS_USRMERGE_DIR");
@@ -14,6 +15,8 @@ fn main() {
     let prefix = env::var("AGENTWRAP_PREFIX").unwrap_or_else(|_| "/usr/local".to_string());
     let prefix = prefix.trim_end_matches('/');
 
+    let bin_path = env::var("AGENTWRAP_BIN_PATH")
+        .unwrap_or_else(|_| format!("{prefix}/bin/agentwrap"));
     let root_helper_path = env::var("AGENTWRAP_ROOT_HELPER_PATH")
         .unwrap_or_else(|_| format!("{prefix}/libexec/agentwrap/agentwrap-root"));
     let rootfs_dir = env::var("AGENTWRAP_ROOTFS_DIR")
@@ -31,6 +34,7 @@ fn main() {
     let sudo_path = env::var("AGENTWRAP_SUDO_PATH")
         .unwrap_or_else(|_| "/usr/bin/sudo".to_string());
 
+    println!("cargo:rustc-env=AGENTWRAP_COMPILED_BIN_PATH={bin_path}");
     println!("cargo:rustc-env=AGENTWRAP_COMPILED_ROOT_HELPER_PATH={root_helper_path}");
     println!("cargo:rustc-env=AGENTWRAP_COMPILED_ROOTFS_DIR={rootfs_dir}");
     println!("cargo:rustc-env=AGENTWRAP_COMPILED_ROOTFS_USRMERGE_DIR={rootfs_usrmerge_dir}");

@@ -34,6 +34,38 @@ except OSError as exc:
 if os.uname().machine == "x86_64":
     rc = libc.syscall(0x40000000 | 39)  # x32 getpid
     assert rc == -1 and ctypes.get_errno() == errno.EPERM, f"x32 errno={ctypes.get_errno()}"
+
+sys_kcmp = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
+if sys_kcmp is not None:
+    pid = os.getpid()
+    libc.syscall.restype = ctypes.c_long
+    rc = libc.syscall(
+        ctypes.c_long(sys_kcmp),
+        ctypes.c_long(pid),
+        ctypes.c_long(pid),
+        ctypes.c_uint64(0),  # KCMP_FILE
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    )
+    assert rc == 0, f"kcmp(KCMP_FILE) failed rc={rc} errno={ctypes.get_errno()}"
+    rc = libc.syscall(
+        ctypes.c_long(sys_kcmp),
+        ctypes.c_long(pid),
+        ctypes.c_long(pid),
+        ctypes.c_uint64(1),  # KCMP_VM
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    )
+    assert rc == -1 and ctypes.get_errno() == errno.EPERM, f"kcmp(KCMP_VM) errno={ctypes.get_errno()}"
+    rc = libc.syscall(
+        ctypes.c_long(sys_kcmp),
+        ctypes.c_long(pid),
+        ctypes.c_long(pid),
+        ctypes.c_uint64(1 << 32),  # upper-32-bit KCMP_FILE bypass
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    )
+    assert rc == -1 and ctypes.get_errno() == errno.EPERM, f"kcmp(1<<32) errno={ctypes.get_errno()}"
 """
 
 
@@ -73,9 +105,39 @@ def run(ctx: TestContext) -> None:
     # 3.1 Seccomp + NoNewPrivs + AGENTWRAP_SANDBOX=true.
     res = run_aw(["--net", "isolated", "python3", "-c", _SECCOMP_PROBE], ws)
     if res.returncode == 0:
-        ctx.rep.passed("NoNewPrivs=1, Seccomp=2, ptrace/io_uring/TIOCSTI/x32 return EPERM, AGENTWRAP_SANDBOX=true")
+        ctx.rep.passed(
+            "NoNewPrivs=1, Seccomp=2, ptrace/io_uring/TIOCSTI/x32/kcmp(KCMP_VM) EPERM, kcmp(KCMP_FILE) allowed"
+        )
     else:
         ctx.rep.failed("seccomp / privilege hardening probe failed", res.stderr)
+
+    # 3.1b Default sandbox hides /dev/dri, keeps /sys empty RO, and provides private 0700 XDG_RUNTIME_DIR.
+    uid = os.getuid()
+    host_rt = Path(f"/run/user/{uid}")
+    sentinel = f".aw-rt-isolation-{os.getpid()}"
+    default_iso_cmd = (
+        "set -euo pipefail; "
+        "! test -e /dev/dri; "
+        '[[ -d /sys && -z "$(ls -A /sys)" ]]; '
+        "! touch /sys/nope 2>/dev/null; "
+        f'[[ "${{XDG_RUNTIME_DIR:-}}" == "/run/user/{uid}" ]]; '
+        '[[ "$(stat -c %a "$XDG_RUNTIME_DIR")" == "700" ]]; '
+        f'touch "$XDG_RUNTIME_DIR/{sentinel}" && test -f "$XDG_RUNTIME_DIR/{sentinel}"'
+    )
+    res_iso = run_aw(
+        ["-p", "system:defaults", "--no-env-profiles", "--net", "none", "/bin/bash", "-c", default_iso_cmd],
+        ws,
+        env={"XDG_RUNTIME_DIR": "/tmp/host-xdg-must-not-leak"},
+    )
+    leaked_host_rt = (host_rt / sentinel).exists()
+    if leaked_host_rt:
+        (host_rt / sentinel).unlink(missing_ok=True)
+    if res_iso.returncode == 0 and not leaked_host_rt:
+        ctx.rep.passed(
+            "default sandbox hides /dev/dri, keeps /sys empty RO, and isolates 0700 XDG_RUNTIME_DIR on tmpfs"
+        )
+    else:
+        ctx.rep.failed("default /dev/dri, /sys, or XDG_RUNTIME_DIR isolation probe failed", res_iso.stderr)
 
     # 3.2 Leaked parent FD >= 3 closed inside sandbox.
     leak_file = ctx.tmp_root / "leaked.txt"

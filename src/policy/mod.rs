@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+pub use crate::gpu::{
+    GpuConfig, GpuDeviceSelector, GpuMissing, GpuMode, GpuPrimarySelector, GpuSelector, GpuVendor,
+    HeadlessGui, PciBdf, RenderNodeName,
+};
 use crate::paths::normalize_lexical;
 
 /// Default size cap for `mode: tmpfs` mounts when `size` is omitted (`64 MiB`).
@@ -22,7 +26,7 @@ pub const MIN_TMPFS_SIZE_BYTES: u64 = 4096;
 pub const DEFAULT_GLOB_MAX_MATCHES: usize = 8192;
 
 /// Paths managed by the synthetic rootfs / kernel that cannot be mounted or masked wholesale.
-const RESERVED_SYSTEM_MOUNTS: &[&str] = &["/", "/proc", "/dev", "/etc", "/home"];
+const RESERVED_SYSTEM_MOUNTS: &[&str] = &["/", "/proc", "/sys", "/dev", "/etc", "/home"];
 
 /// Broad host runtime/temp/shm directories forbidden for host binds (`read` / `write`);
 /// use `ephemeral`, `tmpfs`, `cache`, `deny`, or mount a specific sub-path instead.
@@ -564,6 +568,8 @@ pub struct Policy {
     pub workspace: WorkspaceConfig,
     pub filesystem: FilesystemConfig,
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub gpu: GpuConfig,
     pub environment: EnvironmentConfig,
     /// Canonical backing directories of loaded config files (protected from sandbox write access).
     pub protected_config_dirs: Vec<PathBuf>,
@@ -706,6 +712,50 @@ pub fn validate_static_path_key(key: &str, mode: PathMode) -> Result<()> {
     }
     let norm = normalize_lexical(Path::new(key))?;
     validate_path_target(key, &norm, mode)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Recursively sets `0755` on directories and `0644` on regular files under `root`
+    /// so config-loading tests do not depend on the host `umask` (e.g. `0002` -> `0664`/`0775`).
+    pub(crate) fn harden_config_tree(root: &Path) {
+        let meta = std::fs::symlink_metadata(root).unwrap();
+        if meta.file_type().is_dir() {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for entry in std::fs::read_dir(root).unwrap() {
+                harden_config_tree(&entry.unwrap().path());
+            }
+        } else if meta.file_type().is_file() {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    /// Stages a repo config directory (`etc/agentwrap` or `examples`) into `dst_dir`
+    /// with `0755`/`0644` modes matching `Makefile` `install`.
+    pub(crate) fn stage_config_dir(src_dir: &Path, dst_dir: &Path) {
+        std::fs::create_dir_all(dst_dir).unwrap();
+        std::fs::set_permissions(dst_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in std::fs::read_dir(src_dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let target = dst_dir.join(entry.file_name());
+            if path.is_dir() {
+                stage_config_dir(&path, &target);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+                std::fs::copy(&path, &target).unwrap();
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    /// Writes a synthetic YAML config file with non-group/world-writable `0644` mode.
+    pub(crate) fn write_config_file(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -888,7 +938,7 @@ mod tests {
     #[test]
     fn rejects_reserved_and_broad_host_mounts_while_allowing_submounts_and_ephemeral() {
         // Reserved rootfs/kernel paths rejected for every mode.
-        for path in ["/", "/proc", "/dev", "/etc", "/home", "/etc/"] {
+        for path in ["/", "/proc", "/sys", "/sys/", "/dev", "/etc", "/home", "/etc/"] {
             assert!(PathRule::normalized(path, PathMode::Read, PathRuleInput::default()).is_err(), "{path} read");
             assert!(PathRule::normalized(path, PathMode::Write, PathRuleInput::default()).is_err(), "{path} write");
             assert!(PathRule::normalized(path, PathMode::Deny, PathRuleInput::default()).is_err(), "{path} deny");

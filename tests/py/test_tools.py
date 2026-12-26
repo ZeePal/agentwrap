@@ -9,7 +9,12 @@ import subprocess
 
 import pytest
 
-from agentwrap_tools.check import _read_text_or_none, _sudoers_active_lines
+from agentwrap_tools.check import (
+    _ALLOWED_FHS_DIRS,
+    _USRMERGE_DIRS,
+    _read_text_or_none,
+    _sudoers_active_lines,
+)
 from agentwrap_tools.conf import ConfError, load_agentwrap_conf
 from agentwrap_tools.setup import SetupError, _ensure_tmp_root
 from agentwrap_tools.suites import TestContext as SuiteContext
@@ -64,6 +69,11 @@ def test_read_text_or_none_handles_missing_and_dir(tmp_path: Path) -> None:
     assert _read_text_or_none(sample) == "hello\n"
     assert _read_text_or_none(tmp_path / "missing.txt") is None
     assert _read_text_or_none(tmp_path) is None
+
+
+def test_rootfs_skeleton_includes_sys() -> None:
+    assert "sys" in _ALLOWED_FHS_DIRS
+    assert "sys" in _USRMERGE_DIRS
 
 
 def test_load_agentwrap_conf_rejects_non_root_dir(tmp_path: Path) -> None:

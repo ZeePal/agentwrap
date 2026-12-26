@@ -78,6 +78,13 @@ filesystem:
 network:
   mode: isolated               # Optional: isolated (default) | none | host
 
+gpu:
+  mode: none                   # Optional: none (default) | render
+  device: all                  # Optional: all (default) | integrated | discrete | intel | amd | nvidia | renderD<N> | <PCI BDF>
+  primary: auto                # Optional: auto (default) | integrated | discrete | intel | amd | nvidia | renderD<N> | <PCI BDF>
+  if_missing: skip             # Optional: skip (default) | error
+  headless_gui: builtin        # Optional: builtin (default, active when mode: render) | none | /path/to/wrapper | [/path, arg...]
+
 environment:
   path:                        # Ordered PATH list (supports ~); deduplicated
                                # Ops: path | path-prepend | path-append | path-remove (no path-add)
@@ -183,5 +190,5 @@ environment:
 
 - **`defaults.yaml` special cases:** omitted above for brevity. User `defaults.yaml` requires explicit `extends` (include `system:defaults`, include `-system:defaults` to opt out while extending other profiles, or use `[]` to replace with no parents); system `defaults.yaml` forbids `extends` and delta operators; both forbid `allow_from_env`.
 - **Strict YAML:** single document, `<= 256 KiB`, depth `<= 32`; no anchors (`&`), aliases (`*`), merge keys (`<<`), tags (`!`), duplicate keys, or unknown keys. Quote path keys starting with `:` or containing globs.
-- **Merge rules:** apply order is `-remove`, then `-add` (`-remove`, `-prepend`, `-append` for `path`); map `-add` replaces a key's entire value (no deep merge).
-- **Limits & reserved targets:** `extends` max depth `16` / `64` nodes; wholesale mounts over `/`, `/proc`, `/dev`, `/etc`, `/home` and broad `read`/`write` binds on `/run`, `/var/run`, `/tmp`, `/dev/shm` are rejected; `:workspace/.git` also covers linked-worktree git common dirs.
+- **Merge rules:** apply order is `-remove`, then `-add` (`-remove`, `-prepend`, `-append` for `path`); map `-add` replaces a key's entire value (no deep merge). `gpu.*` fields merge per-scalar (omitted fields inherit, so profiles or user `defaults.yaml` can pre-select `device`/`primary` while keeping `mode: none` until `-p gpu` or `--gpu render` enables it).
+- **Limits & reserved targets:** `extends` max depth `16` / `64` nodes; wholesale mounts over `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/home` and broad `read`/`write` binds on `/run`, `/var/run`, `/tmp`, `/dev/shm` are rejected; `:workspace/.git` also covers linked-worktree git common dirs.

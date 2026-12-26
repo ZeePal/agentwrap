@@ -1,0 +1,14 @@
+schema_version: 1
+description: Godot Engine headless and GPU development
+extends: gui
+allow_from_env: true
+
+filesystem:
+  paths-add:
+    "~/.local/share/godot": { mode: cache, name: godot-data }
+    "~/.config/godot": { mode: cache, name: godot-config }
+    "~/.local/bin": read
+
+environment:
+  path-prepend:
+    - ~/.local/bin
