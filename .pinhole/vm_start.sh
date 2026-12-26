@@ -41,26 +41,32 @@ main() {
     parse_args "$@"
     require_vboxmanage
 
-    local ws_real vm_name state
+    local ws_real out_real vm_name state
     ws_real="$(realpath -e "${ZP_PINHOLE_WORKSPACE:?ZP_PINHOLE_WORKSPACE must be set}")"
     vm_name="$(resolve_vm_name "$VERSION")"
     state="$(get_vm_state "$vm_name")"
 
+    # Ensure host shared-folder output path exists before verifying/rebinding
+    out_real="$(resolve_output_dir "$ws_real" "$vm_name")"
+
     case "$state" in
         running)
+            verify_shared_folders_match "$vm_name" "$ws_real" "$out_real"
             echo "VM '${vm_name}' is already running."
             exit 0
             ;;
-        poweroff|aborted|saved)
+        saved)
+            verify_shared_folders_match "$vm_name" "$ws_real" "$out_real"
+            ;;
+        poweroff|aborted)
+            sync_shared_folder "$vm_name" agentwrap "$ws_real" /mnt/agentwrap ro
+            sync_shared_folder "$vm_name" output "$out_real" /mnt/output rw
             ;;
         *)
             echo "ERROR: VM '${vm_name}' cannot be started from state '${state}'" >&2
             exit 1
             ;;
     esac
-
-    # Ensure host shared-folder output path exists before boot
-    resolve_output_dir "$ws_real" "$vm_name" >/dev/null
 
     if [[ "$HEADLESS" == true ]]; then
         echo "Starting VM '${vm_name}' (headless=true)..."

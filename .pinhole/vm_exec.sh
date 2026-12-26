@@ -108,6 +108,7 @@ main() {
     if [[ "$ASYNC" == true ]]; then
         local out_real exec_id
         out_real="$(resolve_output_dir "$ws_real" "$vm_name")"
+        verify_shared_folders_match "$vm_name" "$ws_real" "$out_real"
         exec_id="$(date +%Y%m%d-%H%M%S)-$$"
         rm -f -- "${out_real}/exec.${exec_id}.log" "${out_real}/exec.${exec_id}.exit"
 
@@ -120,6 +121,8 @@ main() {
         echo "Started exec in VM '${vm_name}' as '${guest_user}'. Monitor tests/vm/output/${vm_name}/exec.${exec_id}.{log,exit}."
         return 0
     fi
+
+    verify_shared_folders_match "$vm_name" "$ws_real" ""
 
     VBoxManage --nologo guestcontrol "$vm_name" run \
         --exe /usr/bin/bash \
