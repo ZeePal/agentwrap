@@ -20,6 +20,8 @@ autoinstall:
       curtin in-target --target=/target -- apt-get install -y
       virtualbox-guest-utils bubblewrap nftables iproute2 sudo
       curl python3 git make shellcheck ca-certificates
+      libgl1-mesa-dri mesa-vulkan-drivers mesa-utils
+      weston xwayland xvfb vulkan-tools
 
   shutdown: reboot
 
@@ -28,8 +30,9 @@ autoinstall:
       - lvresize --resizefs -l +100%FREE /dev/ubuntu-vg/ubuntu-lv
 
     runcmd:
-      # Grant shared-folder access to primary test user
+      # Grant shared-folder & DRM render-node access to primary test user
       - adduser zptest vboxsf
+      - adduser zptest render
 
       # Secondary unprivileged user (no sudo, not in agentwrap) for multi-user isolation tests
       - useradd -m -s /bin/bash zptest2

@@ -58,7 +58,7 @@ build_vm() {
         --boot1 dvd --boot2 disk --boot3 none --boot4 none \
         --nic1 hostonly --nictype1 virtio \
         --host-only-adapter1 "$VM_HOSTONLY_IF" \
-        --graphicscontroller vmsvga --vram 16 --monitorcount 1 \
+        --graphicscontroller vmsvga --vram "$VM_VRAM" --accelerate3d "$VM_ACCEL_3D" --monitorcount 1 \
         --audio-enabled off \
         --clipboard-mode disabled --draganddrop disabled
 

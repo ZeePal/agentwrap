@@ -15,6 +15,8 @@ VM_ISO="${VM_ISO:-${HOME}/Downloads/ubuntu-${VM_VERSION}-live-server-amd64.iso}"
 
 VM_CPUS="${VM_CPUS:-4}"
 VM_MEMORY="${VM_MEMORY:-3072}"
+VM_VRAM="${VM_VRAM:-128}"
+VM_ACCEL_3D="${VM_ACCEL_3D:-on}"
 VM_DISK_SIZE_MB="${VM_DISK_SIZE_MB:-20480}"
 VM_HEADLESS="${VM_HEADLESS:-true}"
 VM_SSH_USER="${VM_SSH_USER:-zptest}"
