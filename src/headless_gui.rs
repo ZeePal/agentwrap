@@ -1,102 +1,52 @@
-//! Built-in in-sandbox headless GUI supervisor (`agentwrap --internal-headless-gui`).
+//! Built-in in-sandbox headless GUI daemon management (Weston Wayland + Xwayland + isolated D-Bus).
 //!
-//! Launches a headless Weston compositor (Wayland + Xwayland, GPU-accelerated via `--use-gl`
-//! whenever `/dev/dri/renderD*` is present) and an optional isolated `dbus-daemon --session`,
-//! each in its own session (`setsid`) with `stdin=/dev/null` and stdout/stderr redirected to
-//! private temp logs, then runs `<COMMAND> [ARGS...]` directly with 100% untouched
-//! `stdin`/`stdout`/`stderr` so ACP JSON-RPC streams, pipes, and interactive TTYs never receive
-//! bytes from Weston, Xwayland, `dbus-daemon`, or D-Bus activated services.
+//! Supervised by [`crate::session::run_internal_session`]. Each background daemon runs in its own
+//! session (`setsid`) with `stdin=/dev/null` and stdout/stderr redirected to private temp logs so
+//! the target command keeps 100% untouched `stdin`/`stdout`/`stderr`.
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use nix::unistd::Uid;
-
-use crate::cli::CommandInvocation;
 use crate::error::{Error, Result};
-use crate::process::wait_child_forwarding_sigterm;
+use crate::session::{
+    find_in_path, format_log_suffix, is_unix_socket, open_private_log, BackgroundDaemon,
+    DAEMON_POLL_INTERVAL,
+};
 
 const WESTON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DBUS_READY_TIMEOUT: Duration = Duration::from_secs(2);
-const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_DAEMON_LOG_BYTES: usize = 8192;
 const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
 
-struct BackgroundDaemon {
-    child: Child,
-    pgid: i32,
-    cleanup_paths: Vec<PathBuf>,
-    log_path: PathBuf,
+/// Running headless Weston + optional isolated `dbus-daemon` session and its exported env vars.
+pub(crate) struct HeadlessGuiSession {
+    // Drop order: terminate D-Bus before Weston.
+    _dbus: Option<BackgroundDaemon>,
+    _weston: BackgroundDaemon,
+    env: Vec<(String, String)>,
 }
 
-impl BackgroundDaemon {
-    fn read_log_tail(&self) -> String {
-        let Ok(bytes) = fs::read(&self.log_path) else {
-            return String::new();
-        };
-        let slice = if bytes.len() > MAX_DAEMON_LOG_BYTES {
-            &bytes[bytes.len() - MAX_DAEMON_LOG_BYTES..]
-        } else {
-            &bytes[..]
-        };
-        String::from_utf8_lossy(slice).trim().to_string()
+impl HeadlessGuiSession {
+    pub(crate) fn env_vars(&self) -> &[(String, String)] {
+        &self.env
     }
 }
 
-impl Drop for BackgroundDaemon {
-    fn drop(&mut self) {
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGTERM);
-            }
-        }
-        let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        if self.pgid > 0 {
-                            unsafe {
-                                libc::kill(-self.pgid, libc::SIGKILL);
-                            }
-                        }
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                        break;
-                    }
-                    std::thread::sleep(DAEMON_POLL_INTERVAL);
-                }
-            }
-        }
-        for path in &self.cleanup_paths {
-            let _ = fs::remove_file(path);
-        }
-        let _ = fs::remove_file(&self.log_path);
-    }
-}
-
-/// Runs `<COMMAND> [ARGS...]` inside an active sandbox under a headless Weston + isolated D-Bus session.
-pub fn run_internal_headless_gui(command: CommandInvocation) -> Result<i32> {
-    verify_inside_sandbox(std::env::var("AGENTWRAP_SANDBOX").ok().as_deref())?;
-
-    let runtime_dir = ensure_sandbox_runtime_dir()?;
+/// Starts headless Weston (Wayland + Xwayland) and an optional isolated `dbus-daemon --session`.
+pub(crate) fn start_headless_gui(runtime_dir: &Path, pid: u32) -> Result<HeadlessGuiSession> {
     ensure_x11_unix_dir(Path::new(X11_UNIX_DIR))?;
     let pre_x11 = snapshot_x11_sockets(Path::new(X11_UNIX_DIR));
 
-    let pid = std::process::id();
     let wayland_display = format!("wayland-aw-{pid}");
     let wayland_sock = runtime_dir.join(&wayland_display);
     let weston_log = PathBuf::from(format!("/tmp/.agentwrap-weston-{pid}.log"));
 
-    let mut weston_guard = spawn_weston(
-        &runtime_dir,
+    let mut weston = spawn_weston(
+        runtime_dir,
         &wayland_display,
         &wayland_sock,
         &weston_log,
@@ -104,7 +54,7 @@ pub fn run_internal_headless_gui(command: CommandInvocation) -> Result<i32> {
     )?;
 
     let display = wait_for_compositor(
-        &mut weston_guard,
+        &mut weston,
         &wayland_sock,
         Path::new(X11_UNIX_DIR),
         &pre_x11,
@@ -113,65 +63,24 @@ pub fn run_internal_headless_gui(command: CommandInvocation) -> Result<i32> {
 
     let dbus_sock = runtime_dir.join(format!("dbus-aw-{pid}.sock"));
     let dbus_log = PathBuf::from(format!("/tmp/.agentwrap-dbus-{pid}.log"));
-    let dbus_guard = spawn_dbus_daemon(&runtime_dir, &wayland_display, &display, &dbus_sock, &dbus_log)?;
+    let dbus = spawn_dbus_daemon(runtime_dir, &wayland_display, &display, &dbus_sock, &dbus_log)?;
 
-    // Launch target directly so stdin/stdout/stderr stay 100% exclusive to the target process
-    // (never inherited by Weston, Xwayland, dbus-daemon, or D-Bus activated services).
-    let mut target_cmd = Command::new(&command.program);
-    target_cmd
-        .args(&command.args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
-        .env("WAYLAND_DISPLAY", &wayland_display)
-        .env("DISPLAY", &display);
-    if dbus_guard.is_some() {
-        target_cmd.env(
-            "DBUS_SESSION_BUS_ADDRESS",
+    let mut env = vec![
+        ("WAYLAND_DISPLAY".to_string(), wayland_display),
+        ("DISPLAY".to_string(), display),
+    ];
+    if dbus.is_some() {
+        env.push((
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
             format!("unix:path={}", dbus_sock.display()),
-        );
-    }
-
-    let mut child = target_cmd.spawn().map_err(|e| {
-        Error::runtime(format!("failed to spawn '{}': {e}", command.program))
-    })?;
-
-    let exit_code = wait_child_forwarding_sigterm(&mut child, None, &command.program)?;
-    drop(dbus_guard);
-    drop(weston_guard);
-    Ok(exit_code)
-}
-
-fn verify_inside_sandbox(sandbox_env: Option<&str>) -> Result<()> {
-    if sandbox_env != Some("true") {
-        return Err(Error::runtime(
-            "--internal-headless-gui is an internal entrypoint for sandboxed execution only",
         ));
     }
-    Ok(())
-}
 
-fn ensure_sandbox_runtime_dir() -> Result<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", Uid::current().as_raw())));
-    if !dir.is_dir() {
-        fs::create_dir_all(&dir).map_err(|e| {
-            Error::runtime(format!(
-                "failed creating XDG_RUNTIME_DIR '{}': {e}",
-                dir.display()
-            ))
-        })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            Error::runtime(format!(
-                "failed setting 0700 on XDG_RUNTIME_DIR '{}': {e}",
-                dir.display()
-            ))
-        })?;
-    }
-    Ok(dir)
+    Ok(HeadlessGuiSession {
+        _dbus: dbus,
+        _weston: weston,
+        env,
+    })
 }
 
 fn ensure_x11_unix_dir(dir: &Path) -> Result<()> {
@@ -247,6 +156,7 @@ fn spawn_weston(
         child,
         pgid,
         cleanup_paths: vec![wayland_sock.to_path_buf(), PathBuf::from(lock)],
+        cleanup_dirs: Vec::new(),
         log_path: log_path.to_path_buf(),
     })
 }
@@ -297,6 +207,7 @@ fn spawn_dbus_daemon(
         child,
         pgid,
         cleanup_paths: vec![dbus_sock.to_path_buf()],
+        cleanup_dirs: Vec::new(),
         log_path: log_path.to_path_buf(),
     };
 
@@ -326,25 +237,6 @@ fn spawn_dbus_daemon(
         }
         std::thread::sleep(DAEMON_POLL_INTERVAL);
     }
-}
-
-fn open_private_log(log_path: &Path, label: &str) -> Result<(fs::File, fs::File)> {
-    let log_out = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(|e| {
-            Error::runtime(format!(
-                "failed creating {label} log '{}': {e}",
-                log_path.display()
-            ))
-        })?;
-    let log_err = log_out.try_clone().map_err(|e| {
-        Error::runtime(format!("failed duplicating {label} log descriptor: {e}"))
-    })?;
-    Ok((log_out, log_err))
 }
 
 fn wait_for_compositor(
@@ -388,20 +280,6 @@ fn wait_for_compositor(
         }
         std::thread::sleep(DAEMON_POLL_INTERVAL);
     }
-}
-
-fn format_log_suffix(log: &str) -> String {
-    if log.is_empty() {
-        String::new()
-    } else {
-        format!(":\n{log}")
-    }
-}
-
-fn is_unix_socket(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_socket())
-        .unwrap_or(false)
 }
 
 fn snapshot_x11_sockets(x11_dir: &Path) -> BTreeSet<String> {
@@ -450,19 +328,6 @@ fn parse_x11_socket_num(name: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,12 +352,5 @@ mod tests {
             find_new_x11_display(tmp.path(), &pre),
             Some(":1".to_string())
         );
-    }
-
-    #[test]
-    fn refuses_internal_headless_gui_outside_sandbox() {
-        assert!(verify_inside_sandbox(None).is_err());
-        assert!(verify_inside_sandbox(Some("false")).is_err());
-        assert!(verify_inside_sandbox(Some("true")).is_ok());
     }
 }

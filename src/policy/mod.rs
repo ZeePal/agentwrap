@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::audio::{AudioConfig, AudioMode};
 use crate::error::{Error, Result};
 pub use crate::gpu::{
     GpuConfig, GpuDeviceSelector, GpuMissing, GpuMode, GpuPrimarySelector, GpuSelector, GpuVendor,
@@ -570,6 +571,8 @@ pub struct Policy {
     pub network: NetworkConfig,
     #[serde(default)]
     pub gpu: GpuConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
     pub environment: EnvironmentConfig,
     /// Canonical backing directories of loaded config files (protected from sandbox write access).
     pub protected_config_dirs: Vec<PathBuf>,

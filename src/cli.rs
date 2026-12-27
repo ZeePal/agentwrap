@@ -3,8 +3,10 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::policy::{
-    GpuDeviceSelector, GpuMode, GpuPrimarySelector, HeadlessGui, NetworkMode, ProfileRef,
+    AudioMode, GpuDeviceSelector, GpuMode, GpuPrimarySelector, HeadlessGui, NetworkMode,
+    ProfileRef,
 };
+use crate::session::SessionFeatures;
 
 /// Validated 32-lowercase-hex Phase 1 -> Phase 2 handoff identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +67,10 @@ pub enum CliAction {
         command: CommandInvocation,
     },
     HandoffPhase2(HandoffId),
-    InternalHeadlessGui(CommandInvocation),
+    InternalSession {
+        features: SessionFeatures,
+        command: CommandInvocation,
+    },
 
     DryRun {
         policy: Box<PolicyArgs>,
@@ -94,6 +99,7 @@ pub struct PolicyArgs {
     pub gpu_device: Option<GpuDeviceSelector>,
     pub gpu_primary: Option<GpuPrimarySelector>,
     pub headless_gui: Option<HeadlessGui>,
+    pub audio_mode: Option<AudioMode>,
     pub workspace_cwd: bool,
 }
 
@@ -115,7 +121,7 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = argv.into_iter().map(Into::into).collect();
-    if let Some(action) = check_internal_headless_gui(&args)? {
+    if let Some(action) = check_internal_session(&args)? {
         return Ok(action);
     }
     if let Some(action) = check_phase2_handoff(&args)? {
@@ -199,18 +205,57 @@ where
     })
 }
 
-fn check_internal_headless_gui(args: &[String]) -> Result<Option<CliAction>> {
-    if args.get(1).map(String::as_str) != Some("--internal-headless-gui") {
+fn check_internal_session(args: &[String]) -> Result<Option<CliAction>> {
+    if args.get(1).map(String::as_str) != Some("--internal-session") {
         return Ok(None);
     }
+    let mut gui = false;
+    let mut audio = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gui" => {
+                if gui {
+                    return Err(Error::usage("--internal-session: duplicate --gui"));
+                }
+                gui = true;
+                i += 1;
+            }
+            "--audio" => {
+                if audio {
+                    return Err(Error::usage("--internal-session: duplicate --audio"));
+                }
+                audio = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            other => {
+                return Err(Error::usage(format!(
+                    "--internal-session: unknown flag '{other}' (expected --gui, --audio, or --)"
+                )));
+            }
+        }
+    }
+    let features = SessionFeatures { gui, audio };
+    if !features.any() {
+        return Err(Error::usage(
+            "--internal-session requires at least one of --gui or --audio",
+        ));
+    }
     let program = args
-        .get(2)
-        .ok_or_else(|| Error::usage("--internal-headless-gui requires <COMMAND>"))?
+        .get(i)
+        .ok_or_else(|| Error::usage("--internal-session requires '-- <COMMAND>'"))?
         .clone();
-    Ok(Some(CliAction::InternalHeadlessGui(CommandInvocation {
-        program,
-        args: args[3..].to_vec(),
-    })))
+    Ok(Some(CliAction::InternalSession {
+        features,
+        command: CommandInvocation {
+            program,
+            args: args[i + 1..].to_vec(),
+        },
+    }))
 }
 
 fn check_phase2_handoff(args: &[String]) -> Result<Option<CliAction>> {
@@ -339,6 +384,14 @@ fn parse_option(arg: &str, args: &[String], idx: usize, state: &mut ParserState)
             }
             let (val, next) = take_value(flag, inline_val, args, idx)?;
             state.policy.headless_gui = Some(HeadlessGui::parse_scalar(&val)?);
+            Ok(next)
+        }
+        "--audio" => {
+            if state.policy.audio_mode.is_some() {
+                return Err(Error::usage("--audio may only be specified once"));
+            }
+            let (val, next) = take_value(flag, inline_val, args, idx)?;
+            state.policy.audio_mode = Some(AudioMode::parse(&val)?);
             Ok(next)
         }
         "--ro" => {
@@ -488,6 +541,7 @@ pub fn usage_text() -> String {
          \x20     --gpu-device <selector>    Expose specific GPU(s) (implies --gpu render)\n\
          \x20     --gpu-primary <selector>   Select primary GPU env hints (implies --gpu render)\n\
          \x20     --headless-gui <mode|path> Override gpu.headless_gui (builtin, none, or wrapper path)\n\
+         \x20     --audio <none|virtual>     Override audio.mode (isolated virtual sink & monitor)\n\
          \x20     --ro                       Mount all workspace roots read-only\n\
          \x20     --cwd                      Use launch cwd without walking up to .git\n\
          \n\
@@ -641,10 +695,24 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        // --internal-headless-gui passes target command and all flags verbatim.
+        // --audio parsing and duplicate/invalid rejection.
+        let aud = parse_args(["agentwrap", "--audio", "virtual", "/bin/true"]).unwrap();
+        match aud {
+            CliAction::Run { policy, .. } => {
+                assert_eq!(policy.audio_mode, Some(AudioMode::Virtual));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["agentwrap", "--audio", "host", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--audio", "virtual", "--audio", "none", "/bin/true"]).is_err());
+
+        // --internal-session parses orthogonal --gui / --audio and passes target argv verbatim.
         let internal = parse_args([
             "agentwrap",
-            "--internal-headless-gui",
+            "--internal-session",
+            "--gui",
+            "--audio",
+            "--",
             "/usr/bin/agy",
             "--help",
             "--",
@@ -653,11 +721,44 @@ mod tests {
         .unwrap();
         assert_eq!(
             internal,
-            CliAction::InternalHeadlessGui(CommandInvocation {
-                program: "/usr/bin/agy".to_string(),
-                args: vec!["--help".to_string(), "--".to_string(), "--flag".to_string()],
-            })
+            CliAction::InternalSession {
+                features: SessionFeatures {
+                    gui: true,
+                    audio: true,
+                },
+                command: CommandInvocation {
+                    program: "/usr/bin/agy".to_string(),
+                    args: vec!["--help".to_string(), "--".to_string(), "--flag".to_string()],
+                },
+            }
         );
-        assert!(parse_args(["agentwrap", "--internal-headless-gui"]).is_err());
+        let audio_only = parse_args([
+            "agentwrap",
+            "--internal-session",
+            "--audio",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ])
+        .unwrap();
+        assert_eq!(
+            audio_only,
+            CliAction::InternalSession {
+                features: SessionFeatures {
+                    gui: false,
+                    audio: true,
+                },
+                command: CommandInvocation {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "true".to_string()],
+                },
+            }
+        );
+        assert!(parse_args(["agentwrap", "--internal-session"]).is_err());
+        assert!(parse_args(["agentwrap", "--internal-session", "--", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--internal-session", "--gui"]).is_err());
+        assert!(parse_args(["agentwrap", "--internal-session", "--gui", "--gui", "--", "/bin/true"]).is_err());
+        assert!(parse_args(["agentwrap", "--internal-session", "--bogus", "--", "/bin/true"]).is_err());
     }
 }

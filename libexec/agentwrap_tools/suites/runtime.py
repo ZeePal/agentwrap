@@ -45,6 +45,7 @@ _AW_VALUE_FLAGS = frozenset({
     "--gpu-device",
     "--gpu-primary",
     "--headless-gui",
+    "--audio",
 })
 _SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
 _SHELL_PREFIX_KEYWORDS = frozenset({"then", "do", "else", "!"})
@@ -598,6 +599,155 @@ def _probe_gpu_and_headless_gui(ctx: TestContext, ws: Path) -> None:
             ctx.rep.failed("-p gui Wayland/X11 hardware EGL probe failed", detail)
 
 
+def _probe_virtual_audio(ctx: TestContext, ws: Path) -> None:
+    has_pw = bool(shutil.which("pipewire") and shutil.which("wireplumber"))
+    has_pa = bool(shutil.which("pulseaudio"))
+    if not (has_pw or has_pa):
+        ctx.rep.skipped("virtual audio probe: neither pipewire+wireplumber nor pulseaudio installed")
+        return
+
+    acp_payload = '{"jsonrpc":"2.0","method":"audio_ping","id":7}\n'
+
+    # 1. Audio-only (no GPU, no Weston): verifies zero /dev/snd, /etc/asound.conf, PULSE_SERVER, and clean stdio.
+    audio_only_cmd = (
+        "set -euo pipefail; "
+        "! test -e /dev/snd; "
+        "! test -e /dev/dri; "
+        'test -z "${WAYLAND_DISPLAY:-}"; '
+        'test -z "${DISPLAY:-}"; '
+        "test -f /etc/asound.conf; "
+        "! touch /etc/asound.conf 2>/dev/null; "
+        'test -n "${PULSE_SERVER:-}"; '
+        'pulse_sock="${PULSE_SERVER#unix:}"; '
+        'test -S "$pulse_sock"; '
+        'test -f "${PULSE_COOKIE:-}"; '
+        "cat"
+    )
+    res_aud = subprocess.run(
+        [
+            "agentwrap", "-p", "system:defaults", "-p", "system:audio", "--no-env-profiles",
+            "--net", "none", "/bin/bash", "-c", audio_only_cmd,
+        ],
+        cwd=ws,
+        input=acp_payload,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if res_aud.returncode == 0 and res_aud.stdout == acp_payload and res_aud.stderr == "":
+        ctx.rep.passed(
+            "-p audio runs isolated virtual audio (no /dev/snd, no GPU/GUI, zero stdout/stderr pollution)"
+        )
+    else:
+        detail = f"rc={res_aud.returncode}\nstdout={res_aud.stdout!r}\nstderr={res_aud.stderr!r}"
+        ctx.rep.failed("-p audio standalone isolation probe failed", detail)
+
+    # 2. End-to-end ALSA -> Pulse -> PipeWire playback + monitor capture probe (when aplay & pw-record exist).
+    if shutil.which("aplay") and shutil.which("pw-record") and has_pw:
+        pcm_probe = (
+            "set -euo pipefail; "
+            "python3 -c '"
+            "import math, struct, wave; "
+            "w = wave.open(\"/tmp/tone.wav\", \"wb\"); "
+            "w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); "
+            "w.writeframes(b\"\".join(struct.pack(\"<hh\", "
+            "int(16000*math.sin(2*math.pi*440*i/48000)), "
+            "int(16000*math.sin(2*math.pi*440*i/48000))) for i in range(14400))); "
+            "w.close()'; "
+            "timeout -k 1 1.5 pw-record --target=agentwrap-virtual-sink "
+            "-P '{ stream.capture.sink=true }' /tmp/rec.wav </dev/null >/dev/null 2>&1 & "
+            "rec_pid=$!; "
+            "sleep 0.25; "
+            "aplay -q /tmp/tone.wav; "
+            "wait $rec_pid || true; "
+            "python3 -c '"
+            "import struct, wave; "
+            "w = wave.open(\"/tmp/rec.wav\", \"rb\"); "
+            "data = w.readframes(w.getnframes()); "
+            "samples = struct.unpack(f\"<{len(data)//2}h\", data) if data else (); "
+            "peak = max((abs(s) for s in samples), default=0); "
+            "assert peak >= 4000, f\"expected audible captured tone, got peak={peak} frames={w.getnframes()}\"; "
+            "print(f\"peak={peak}\")'"
+        )
+        res_pcm = run_aw(
+            [
+                "-p", "system:defaults", "-p", "system:audio", "--no-env-profiles",
+                "--net", "none", "/bin/bash", "-c", pcm_probe,
+            ],
+            ws,
+            timeout=30,
+        )
+        if res_pcm.returncode == 0 and "peak=" in res_pcm.stdout:
+            ctx.rep.passed(
+                f"-p audio ALSA->Pulse->PipeWire playback and monitor capture verified ({res_pcm.stdout.strip()})"
+            )
+        else:
+            detail = (res_pcm.stdout + "\n" + res_pcm.stderr).strip()
+            ctx.rep.failed("-p audio ALSA playback + monitor capture probe failed", detail)
+    else:
+        ctx.rep.skipped("-p audio PCM roundtrip probe: requires pipewire, wireplumber, aplay, and pw-record")
+
+    # 3. Combined GUI + Audio (-p godot) + opt-out (--audio none) when GPU render node & weston exist.
+    render_node = Path("/dev/dri/renderD128")
+    if render_node.exists() and os.access(render_node, os.R_OK | os.W_OK) and shutil.which("weston"):
+        both_cmd = (
+            "set -euo pipefail; "
+            "! test -e /dev/snd; "
+            "test -c /dev/dri/renderD128; "
+            'test -n "${WAYLAND_DISPLAY:-}"; '
+            'test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; '
+            'test -n "${DISPLAY:-}"; '
+            'test -n "${PULSE_SERVER:-}"; '
+            'test -S "${PULSE_SERVER#unix:}"; '
+            "test -f /etc/asound.conf; "
+            "cat"
+        )
+        res_both = subprocess.run(
+            [
+                "agentwrap", "-p", "system:defaults", "-p", "system:godot", "--no-env-profiles",
+                "--net", "none", "/bin/bash", "-c", both_cmd,
+            ],
+            cwd=ws,
+            input=acp_payload,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if res_both.returncode == 0 and res_both.stdout == acp_payload and res_both.stderr == "":
+            ctx.rep.passed(
+                "-p godot runs unified GUI + virtual audio supervisor with zero stdout/stderr pollution"
+            )
+        else:
+            detail = f"rc={res_both.returncode}\nstdout={res_both.stdout!r}\nstderr={res_both.stderr!r}"
+            ctx.rep.failed("-p godot unified GUI + virtual audio probe failed", detail)
+
+        optout_cmd = (
+            "set -euo pipefail; "
+            "test -c /dev/dri/renderD128; "
+            'test -n "${WAYLAND_DISPLAY:-}"; '
+            'test -z "${PULSE_SERVER:-}"; '
+            "! test -e /etc/asound.conf; "
+            "! test -e /dev/snd"
+        )
+        res_optout = run_aw(
+            [
+                "-p", "system:defaults", "-p", "system:godot", "--no-env-profiles",
+                "--net", "none", "--audio", "none", "/bin/bash", "-c", optout_cmd,
+            ],
+            ws,
+            timeout=30,
+        )
+        if res_optout.returncode == 0:
+            ctx.rep.passed("-p godot --audio none disables virtual audio while keeping headless GUI")
+        else:
+            detail = (res_optout.stdout + "\n" + res_optout.stderr).strip()
+            ctx.rep.failed("-p godot --audio none opt-out probe failed", detail)
+    else:
+        ctx.rep.skipped("-p godot combined GUI+audio probe: requires accessible /dev/dri/renderD128 and weston")
+
+
 def run(ctx: TestContext) -> None:
     """Executes runtime compatibility and unauthenticated harness probes."""
     ctx.rep.section("runtime", "Runtime & Unauthenticated Harness Probes")
@@ -634,3 +784,4 @@ def run(ctx: TestContext) -> None:
     _probe_codex_sandbox(ctx)
     _probe_agy_sandbox(ctx)
     _probe_gpu_and_headless_gui(ctx, ws)
+    _probe_virtual_audio(ctx, ws)

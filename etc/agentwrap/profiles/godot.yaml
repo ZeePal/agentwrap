@@ -1,7 +1,8 @@
 schema_version: 1
-description: Godot Engine headless and GPU development
-extends: gui
-allow_from_env: true
+description: Godot Engine headless GPU, GUI, and virtual audio development
+extends:
+  - gui
+  - audio
 
 filesystem:
   paths-add:

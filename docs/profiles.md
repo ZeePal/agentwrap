@@ -27,7 +27,7 @@ Policies merge deterministically from lowest to highest precedence ([src/policy/
 1. **Base `defaults`** (`~/.config/agentwrap/defaults.yaml` or `/etc/agentwrap/defaults.yaml`)
 2. **CLI `-p` profiles** (left-to-right; each expands its `extends` DAG root-to-leaf, deduplicated by origin + name)
 3. **Host `AGENTWRAP_PROFILES`** (left-to-right unless `--no-env-profiles`; every node in the DAG must have `allow_from_env: true`)
-4. **Ad-hoc CLI flags** (`-r`, `-w`, `-d`, `--deny-file`, `-e`, `--env-file`, `--net`, `--gpu`, `--gpu-device`, `--gpu-primary`, `--headless-gui`, `--ro`, `--cwd`)
+4. **Ad-hoc CLI flags** (`-r`, `-w`, `-d`, `--deny-file`, `-e`, `--env-file`, `--net`, `--gpu`, `--gpu-device`, `--gpu-primary`, `--headless-gui`, `--audio`, `--ro`, `--cwd`)
 5. **Compiled-in invariants** (`AGENTWRAP_SANDBOX=true`, canonical `PWD`, strip `AGENTWRAP_PROFILES`, canonical config write-protection guard)
 
 Merge rules:
@@ -61,8 +61,15 @@ Merge rules:
 - `device` (`all` default) filters exposed GPUs (`integrated`, `discrete`, `intel`, `amd`, `nvidia`, `renderD<N>`, or PCI BDF like `0000:01:00.0`). Exposing a single GPU makes it inherently primary across all APIs while minimizing kernel attack surface.
 - `primary` (`auto` default) injects primary-GPU hints (`DRI_PRIME`, `MESA_VK_DEVICE_SELECT`, plus `__NV_PRIME_RENDER_OFFLOAD` / `__GLX_VENDOR_LIBRARY_NAME` for NVIDIA) before `environment.variables` (so explicit `set`/`drop` overrides win).
 - `if_missing` (`skip` default) falls back cleanly to CPU when no GPU matches; `error` fails fast with discovered GPU details.
-- `headless_gui` (`builtin` default, active whenever `mode: render`): automatically wraps the sandbox command in `agentwrap`'s built-in Rust Weston (Wayland + Xwayland) + D-Bus supervisor ([src/headless_gui.rs](../src/headless_gui.rs)) while preserving `stdin`/`stdout`/`stderr` untouched for ACP/pipes/TTYs. Set `headless_gui: none` to opt out (pure compute/EGL), or set a mounted wrapper path / argv list (`headless_gui: ~/.local/bin/my-init` or `[/opt/my-init, --flag]`) that sets up the environment and `exec`s `"$@"`.
-- Packaged profiles: `gpu` (`gpu.mode: render`), `gui` (extends `gpu`, enlarges `/dev/shm` to `2g` and `/run` to `256m`), `godot` (extends `gui`, adds isolated Godot cache mounts), and `blender` (extends `gui`, adds isolated `~/.config/blender` cache mount).
+- `headless_gui` (`builtin` default, active whenever `mode: render`): automatically wraps the sandbox command in `agentwrap`'s built-in Rust session supervisor ([src/session.rs](../src/session.rs), [src/headless_gui.rs](../src/headless_gui.rs)) running headless Weston (Wayland + Xwayland) + isolated D-Bus while preserving `stdin`/`stdout`/`stderr` untouched for ACP/pipes/TTYs. Set `headless_gui: none` to opt out (pure compute/EGL), or set a mounted wrapper path / argv list (`headless_gui: ~/.local/bin/my-init` or `[/opt/my-init, --flag]`) that sets up the environment and `exec`s `"$@"`.
+- Packaged profiles: `gpu` (`gpu.mode: render`), `gui` (extends `gpu`, enlarges `/dev/shm` to `2g` and `/run` to `256m`), `godot` (extends `gui` and `audio`, adds isolated Godot cache mounts), and `blender` (extends `gui`, adds isolated `~/.config/blender` cache mount).
+
+### `audio`
+- `mode: none` (default): no audio daemon or ALSA configuration is provided; `/dev/snd` stays hidden.
+- `mode: virtual`: starts a strictly isolated in-sandbox virtual audio server ([src/audio.rs](../src/audio.rs)) inside the sandbox's private `XDG_RUNTIME_DIR` (preferring `pipewire` + minimal headless `wireplumber` with `libpipewire-module-protocol-pulse` and `support.null-audio-sink`, falling back to standalone `pulseaudio`), injects a synthetic `/etc/asound.conf` memfd routing ALSA `default` to the virtual server, and sets `PULSE_SERVER`, `PULSE_COOKIE`, and (when PipeWire is active) `PIPEWIRE_REMOTE`.
+- Fully orthogonal to `gpu` / `headless_gui`: works standalone (`-p audio` / `--audio virtual`), combined with built-in headless GUI inside a single `--internal-session --gui --audio` supervisor (`-p gui,audio` / `-p godot`), or layered around a custom `gpu.headless_gui` wrapper. Never exposes `/dev/snd/*`, host PipeWire/PulseAudio sockets, microphones, or speakers.
+- Exposes virtual null sink `agentwrap-virtual-sink` and its monitor source so automated tests can exercise real PulseAudio/ALSA/PipeWire backends (e.g. Godot without `--audio-driver Dummy`) and capture/verify mixed PCM output (`pw-record`, `parec`, `ffmpeg`).
+- Packaged profile: `audio` (`audio.mode: virtual`).
 
 ### `environment`
 - Sandbox environment always starts **cleared** from the host ([src/env.rs](../src/env.rs)).

@@ -1,0 +1,5 @@
+schema_version: 1
+description: Isolated virtual audio sink and monitor (zero host audio access)
+
+audio:
+  mode: virtual

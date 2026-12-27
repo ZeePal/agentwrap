@@ -9,7 +9,7 @@ use crate::paths::{is_path_covering, normalize_lexical};
 use crate::policy::yaml::{ListOp, MapOp, PathListOp, RawPolicyFile};
 use crate::policy::{
     is_glob_pattern, is_reserved_env_name, is_valid_path_key, validate_path_target,
-    validate_static_path_key, CommandFormat, EntryKind, EnvVarSpec, EnvironmentConfig,
+    validate_static_path_key, AudioConfig, CommandFormat, EntryKind, EnvVarSpec, EnvironmentConfig,
     FilesystemConfig, GlobScanConfig, GpuConfig, GpuMode, HeadlessGui, MissingPolicy,
     NetworkConfig, NetworkMode, PathMode, PathRule, Policy, TmpfsSize, WorkspaceConfig,
     WorkspacePrimary, WriteMissing, MIN_TMPFS_SIZE_BYTES,
@@ -30,6 +30,7 @@ pub fn merge_layers(layers: &[RawPolicyFile], protected_config_dirs: Vec<PathBuf
             mode: NetworkMode::Isolated,
         },
         gpu: GpuConfig::default(),
+        audio: AudioConfig::default(),
         environment: EnvironmentConfig {
             path: Vec::new(),
             env_files: Vec::new(),
@@ -76,6 +77,10 @@ fn apply_layer(policy: &mut Policy, layer: &RawPolicyFile) {
     }
     if let Some(ref headless_gui) = layer.gpu.headless_gui {
         policy.gpu.headless_gui = headless_gui.clone();
+    }
+
+    if let Some(mode) = layer.audio.mode {
+        policy.audio.mode = mode;
     }
 
     apply_path_list_op(&mut policy.environment.path, &layer.environment.path);
@@ -182,6 +187,9 @@ pub fn apply_adhoc_overrides(policy: &mut Policy, args: &PolicyArgs) -> Result<(
         {
             policy.gpu.mode = GpuMode::Render;
         }
+    }
+    if let Some(mode) = args.audio_mode {
+        policy.audio.mode = mode;
     }
     if args.workspace_cwd {
         policy.workspace.primary = WorkspacePrimary::Cwd;
@@ -986,6 +994,7 @@ filesystem:
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1113,11 +1122,22 @@ filesystem:
             strict_root_defaults: false,
         };
 
-        // Default has gpu.mode == none.
+        // Default has gpu.mode == none and audio.mode == none.
         let base = load_and_merge_policy(&src, &PolicyArgs::default(), None).unwrap();
         assert_eq!(base.gpu.mode, GpuMode::None);
+        assert_eq!(base.audio.mode, crate::policy::AudioMode::None);
 
-        // -p godot extends gui -> gpu, inheriting mode: render + tmpfs sizes + godot caches.
+        // -p audio enables virtual audio without enabling GPU.
+        let CliAction::Run { policy: audio_args, .. } =
+            parse_args(["agentwrap", "-p", "audio", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let audio_pol = load_and_merge_policy(&src, &audio_args, None).unwrap();
+        assert_eq!(audio_pol.gpu.mode, GpuMode::None);
+        assert_eq!(audio_pol.audio.mode, crate::policy::AudioMode::Virtual);
+
+        // -p godot extends gui + audio, inheriting gpu.mode: render, audio.mode: virtual, tmpfs sizes, and godot caches.
         let CliAction::Run { policy: godot_args, .. } =
             parse_args(["agentwrap", "-p", "godot", "/bin/true"]).unwrap()
         else {
@@ -1125,6 +1145,7 @@ filesystem:
         };
         let godot = load_and_merge_policy(&src, &godot_args, None).unwrap();
         assert_eq!(godot.gpu.mode, GpuMode::Render);
+        assert_eq!(godot.audio.mode, crate::policy::AudioMode::Virtual);
         assert_eq!(
             godot.filesystem.paths.get("/dev/shm"),
             Some(&PathRule::Tmpfs {
@@ -1175,6 +1196,7 @@ filesystem:
         };
         let gamedev = load_and_merge_policy(&gamedev_src, &gd_args, None).unwrap();
         assert_eq!(gamedev.gpu.mode, GpuMode::Render);
+        assert_eq!(gamedev.audio.mode, crate::policy::AudioMode::Virtual);
         assert!(gamedev.filesystem.paths.contains_key("~/.local/share/godot"));
         assert!(gamedev.filesystem.paths.contains_key("~/.config/blender"));
         assert!(gamedev.filesystem.paths.contains_key("/var/cache/agentwrap/pip"));
@@ -1227,5 +1249,24 @@ filesystem:
             custom_pol.gpu.headless_gui,
             HeadlessGui::Command(vec!["/opt/my-init".to_string()])
         );
+
+        // --audio none overrides -p godot; --audio virtual enables audio without GPU.
+        let CliAction::Run { policy: no_aud, .. } =
+            parse_args(["agentwrap", "-p", "godot", "--audio", "none", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let no_aud_pol = load_and_merge_policy(&src, &no_aud, None).unwrap();
+        assert_eq!(no_aud_pol.gpu.mode, GpuMode::Render);
+        assert_eq!(no_aud_pol.audio.mode, crate::policy::AudioMode::None);
+
+        let CliAction::Run { policy: aud_only, .. } =
+            parse_args(["agentwrap", "--audio", "virtual", "/bin/true"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let aud_only_pol = load_and_merge_policy(&src, &aud_only, None).unwrap();
+        assert_eq!(aud_only_pol.gpu.mode, GpuMode::None);
+        assert_eq!(aud_only_pol.audio.mode, crate::policy::AudioMode::Virtual);
     }
 }

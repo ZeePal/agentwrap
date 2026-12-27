@@ -2,7 +2,7 @@
 
 Defense-in-depth Linux sandbox launcher for AI coding agents. Wraps unprivileged tools (`codex`, `claude`, `pi`, `agy`, etc.) in Bubblewrap (`bwrap`) with a synthetic read-only rootfs, default-deny seccomp BPF, composable YAML profiles, and a root-isolated network namespace (`nftables` drops LAN/private/loopback egress while allowing public internet).
 
-> **Status:** v3 alpha (`3.0.0-alpha.4`). Passive `.deb` / `make install`; `network.mode: isolated` is opt-in via `agentwrap-setup` or manual host setup.
+> **Status:** v3 alpha (`3.0.0-alpha.5`). Passive `.deb` / `make install`; `network.mode: isolated` is opt-in via `agentwrap-setup` or manual host setup.
 
 ## Quick Start
 

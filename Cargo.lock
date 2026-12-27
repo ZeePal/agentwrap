@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "agentwrap"
-version = "3.0.0-alpha.4"
+version = "3.0.0-alpha.5"
 dependencies = [
  "getrandom 0.2.17",
  "globset",

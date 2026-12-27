@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod bwrap;
 pub mod cli;
 pub mod env;
@@ -11,4 +12,5 @@ pub mod paths;
 pub mod policy;
 pub mod process;
 pub mod seccomp;
+pub mod session;
 pub mod workspace;

@@ -675,6 +675,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec!["/usr/bin".to_string(), "/bin".to_string()],
                 env_files: vec![],

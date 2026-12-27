@@ -241,6 +241,9 @@ fn describe_cli_overrides(args: &PolicyArgs) -> Vec<String> {
     if let Some(ref headless_gui) = args.headless_gui {
         out.push(format!("--headless-gui {}", headless_gui.describe_cli()));
     }
+    if let Some(mode) = args.audio_mode {
+        out.push(format!("--audio {}", mode.as_str()));
+    }
     if args.workspace_cwd {
         out.push("--cwd".to_string());
     }
@@ -289,6 +292,7 @@ pub fn check_configs(
         || args.gpu_device.is_some()
         || args.gpu_primary.is_some()
         || args.headless_gui.is_some()
+        || args.audio_mode.is_some()
         || args.workspace_cwd
         || (!args.no_env_profiles && env_profiles_raw.is_some_and(|v| !v.is_empty()));
 

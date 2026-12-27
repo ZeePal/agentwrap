@@ -2,9 +2,9 @@ use std::fmt::Write;
 
 use crate::policy::loader::{ConfigOrigin, PolicyProvenance, ProfileTraceNode};
 use crate::policy::{
-    is_glob_pattern, CommandExec, CommandFormat, CommandSpec, EntryKind, EnvVarSpec, GpuConfig,
-    GpuDeviceSelector, GpuMissing, GpuPrimarySelector, HeadlessGui, MissingPolicy, PathRule,
-    Policy, TmpfsSize, WorkspacePrimary, WriteMissing,
+    is_glob_pattern, AudioConfig, CommandExec, CommandFormat, CommandSpec, EntryKind, EnvVarSpec,
+    GpuConfig, GpuDeviceSelector, GpuMissing, GpuPrimarySelector, HeadlessGui, MissingPolicy,
+    PathRule, Policy, TmpfsSize, WorkspacePrimary, WriteMissing,
 };
 
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -33,6 +33,7 @@ pub fn render_policy_yaml(
     write_filesystem_section(&mut out, policy, mode);
     write_network_section(&mut out, policy);
     write_gpu_section(&mut out, policy, mode);
+    write_audio_section(&mut out, policy, mode);
     write_environment_section(&mut out, policy, mode);
     out
 }
@@ -309,6 +310,14 @@ fn write_gpu_section(out: &mut String, policy: &Policy, mode: RenderMode) {
             }
         }
     }
+}
+
+fn write_audio_section(out: &mut String, policy: &Policy, mode: RenderMode) {
+    if mode == RenderMode::Compact && policy.audio == AudioConfig::default() {
+        return;
+    }
+    out.push_str("\naudio:\n");
+    let _ = writeln!(out, "  mode: {}", policy.audio.mode.as_str());
 }
 
 fn write_environment_section(out: &mut String, policy: &Policy, mode: RenderMode) {
@@ -799,6 +808,9 @@ mod tests {
                     "~/.local/bin/my-gui-init".to_string(),
                     "--flag".to_string(),
                 ]),
+            },
+            audio: AudioConfig {
+                mode: crate::policy::AudioMode::Virtual,
             },
             environment: EnvironmentConfig {
                 path: vec!["~".to_string(), "/usr/bin".to_string()],

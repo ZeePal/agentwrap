@@ -1031,6 +1031,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1088,6 +1089,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths: ro_paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1147,6 +1149,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1240,6 +1243,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1286,6 +1290,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1343,6 +1348,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1415,6 +1421,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1493,6 +1500,7 @@ mod tests {
             filesystem: FilesystemConfig { glob_scan: crate::policy::GlobScanConfig::default(), paths },
             network: NetworkConfig { mode: NetworkMode::None },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig { path: vec![], env_files: vec![], variables: BTreeMap::new(), commands: BTreeMap::new() },
             protected_config_dirs: vec![home.join(".config/agentwrap")],
         };
@@ -1590,6 +1598,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1644,6 +1653,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],

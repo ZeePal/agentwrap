@@ -22,6 +22,7 @@ autoinstall:
       curl python3 git make shellcheck ca-certificates
       libgl1-mesa-dri mesa-vulkan-drivers mesa-utils
       weston xwayland xvfb vulkan-tools
+      pipewire wireplumber pipewire-pulse libasound2-plugins alsa-utils
 
   shutdown: reboot
 

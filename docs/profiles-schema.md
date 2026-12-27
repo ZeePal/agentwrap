@@ -85,6 +85,9 @@ gpu:
   if_missing: skip             # Optional: skip (default) | error
   headless_gui: builtin        # Optional: builtin (default, active when mode: render) | none | /path/to/wrapper | [/path, arg...]
 
+audio:
+  mode: none                   # Optional: none (default) | virtual (isolated in-sandbox null sink & monitor)
+
 environment:
   path:                        # Ordered PATH list (supports ~); deduplicated
                                # Ops: path | path-prepend | path-append | path-remove (no path-add)

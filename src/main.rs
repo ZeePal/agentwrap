@@ -14,7 +14,6 @@ use agentwrap::error::{Error, Result, EXIT_OK};
 use agentwrap::fs::{build_mount_plan, MountPlanRequest, PlanMode};
 use agentwrap::gpu::resolve_gpu_plan;
 use agentwrap::handoff::{receive_phase2_handoff, run_phase1_handoff, Phase2Handoff};
-use agentwrap::headless_gui::run_internal_headless_gui;
 use agentwrap::netns::is_in_netns;
 use agentwrap::paths::{
     ensure_user_runtime_dir, env_abs_path, print_compiled_paths, resolve_host_home,
@@ -30,6 +29,7 @@ use agentwrap::policy::{NetworkMode, Policy, WorkspacePrimary};
 use agentwrap::process::{
     disable_core_dumps, harden_process_dumpable, is_no_new_privs, reset_sigchld_default,
 };
+use agentwrap::session::run_internal_session;
 use agentwrap::workspace::{
     is_synthetic_home_workspace, resolve_workspaces, ResolvedWorkspaces, WorkspaceRoot,
 };
@@ -49,8 +49,8 @@ fn run() -> Result<i32> {
     reset_sigchld_default()?;
 
     let action = parse_args(std::env::args())?;
-    if let CliAction::InternalHeadlessGui(command) = action {
-        return run_internal_headless_gui(command);
+    if let CliAction::InternalSession { features, command } = action {
+        return run_internal_session(features, command);
     }
 
     // Disable core dumps on host agentwrap while preserving rlim_max so bwrap pre_exec can restore
@@ -63,7 +63,7 @@ fn run() -> Result<i32> {
             run_phase1(*policy, command, orig_core_rlim_cur)
         }
         CliAction::HandoffPhase2(handoff_id) => run_phase2(&handoff_id),
-        CliAction::InternalHeadlessGui(_) => unreachable!("handled above"),
+        CliAction::InternalSession { .. } => unreachable!("handled above"),
 
         CliAction::DryRun { policy, command } => {
             harden_process_dumpable()?;

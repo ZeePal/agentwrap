@@ -1,6 +1,5 @@
 schema_version: 1
 description: Hardware GPU render-node isolation
-allow_from_env: true
 
 gpu:
   mode: render

@@ -7,8 +7,8 @@ use crate::policy::strict_yaml::{
 };
 pub use crate::policy::strict_yaml::MAX_YAML_BYTES;
 use crate::policy::{
-    is_reserved_env_name, is_valid_env_name, is_valid_path_key, CommandExec, CommandFormat,
-    CommandSpec, EntryKind, EnvVarSpec, GpuDeviceSelector, GpuMissing, GpuMode,
+    is_reserved_env_name, is_valid_env_name, is_valid_path_key, AudioMode, CommandExec,
+    CommandFormat, CommandSpec, EntryKind, EnvVarSpec, GpuDeviceSelector, GpuMissing, GpuMode,
     GpuPrimarySelector, HeadlessGui, IfMissing, NetworkMode, PathMode, PathRule, PathRuleInput,
     ProfileRef, ProfileScope, TmpfsSize, WorkspacePrimary,
 };
@@ -381,6 +381,11 @@ pub struct RawGpu {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct RawAudio {
+    pub mode: Option<AudioMode>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RawEnvironment {
     pub path: PathListOp,
     pub env_files: ListOp,
@@ -397,6 +402,7 @@ pub struct RawPolicyFile {
     pub filesystem: RawFilesystem,
     pub network: RawNetwork,
     pub gpu: RawGpu,
+    pub audio: RawAudio,
     pub environment: RawEnvironment,
 }
 
@@ -416,6 +422,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
     let mut filesystem = RawFilesystem::default();
     let mut network = RawNetwork::default();
     let mut gpu = RawGpu::default();
+    let mut audio = RawAudio::default();
     let mut environment = RawEnvironment::default();
 
     for (key, val) in entries {
@@ -437,6 +444,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
             "filesystem" => filesystem = decode_filesystem(val, label, kind)?,
             "network" => network = decode_network(val, label)?,
             "gpu" => gpu = decode_gpu(val, label)?,
+            "audio" => audio = decode_audio(val, label)?,
             "environment" => environment = decode_environment(val, label, kind)?,
             other => {
                 return Err(Error::usage(format!(
@@ -475,6 +483,7 @@ fn decode_root(entries: Vec<(String, YamlVal)>, label: &str, kind: FileKind) -> 
         filesystem,
         network,
         gpu,
+        audio,
         environment,
     })
 }
@@ -863,6 +872,22 @@ fn decode_headless_gui(val: YamlVal, label: &str) -> Result<HeadlessGui> {
             "{label}: gpu.headless_gui must be 'builtin', 'none', a wrapper path string, or a list of argv strings"
         ))),
     }
+}
+
+fn decode_audio(val: YamlVal, label: &str) -> Result<RawAudio> {
+    let entries = expect_map(val, label, "audio")?;
+    let mut out = RawAudio::default();
+    for (k, v) in entries {
+        if k == "mode" {
+            let raw = expect_str(v, label, "audio.mode")?;
+            out.mode = Some(AudioMode::parse(&raw)?);
+        } else {
+            return Err(Error::usage(format!(
+                "{label}: unknown key 'audio.{k}'"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn decode_environment(val: YamlVal, label: &str, kind: FileKind) -> Result<RawEnvironment> {
@@ -1353,6 +1378,27 @@ mod tests {
             "schema_version: 1\ngpu:\n  headless_gui: [builtin]\n",
         ] {
             assert!(parse_policy_yaml(bad, "bad.yaml", FileKind::Profile).is_err(), "expected error for: {bad}");
+        }
+    }
+
+    #[test]
+    fn validates_audio_section_and_rejects_invalid_values() {
+        let ok = "schema_version: 1\naudio:\n  mode: virtual\n";
+        let raw = parse_policy_yaml(ok, "ok.yaml", FileKind::Profile).unwrap();
+        assert_eq!(raw.audio.mode, Some(AudioMode::Virtual));
+
+        let none = "schema_version: 1\naudio:\n  mode: none\n";
+        let raw_none = parse_policy_yaml(none, "none.yaml", FileKind::Profile).unwrap();
+        assert_eq!(raw_none.audio.mode, Some(AudioMode::None));
+
+        for bad in [
+            "schema_version: 1\naudio:\n  mode: host\n",
+            "schema_version: 1\naudio:\n  mode: virtual\n  extra: true\n",
+        ] {
+            assert!(
+                parse_policy_yaml(bad, "bad.yaml", FileKind::Profile).is_err(),
+                "expected error for: {bad}"
+            );
         }
     }
 

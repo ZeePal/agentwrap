@@ -517,6 +517,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: crate::policy::GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],

@@ -25,6 +25,7 @@ use std::process::Command;
 
 use nix::unistd::{Gid, Group, Uid, User};
 
+use crate::audio::synthesize_asound_conf;
 use crate::env::DryRunEnvPlan;
 use crate::error::{Error, Result};
 use crate::fs::symlink::pin_path_openat2;
@@ -34,7 +35,9 @@ use crate::paths::{
     COMPILED_BIN_PATH, COMPILED_BWRAP_PATH, COMPILED_DENY_FILE, COMPILED_EMPTY_FILE,
     COMPILED_NETNS_PATH, COMPILED_ROOTFS_DIR, COMPILED_ROOTFS_USRMERGE_DIR,
 };
-use crate::policy::{EntryKind, GpuMode, HeadlessGui, NetworkMode, Policy, TmpfsSize, WorkspacePrimary};
+use crate::policy::{
+    AudioMode, EntryKind, GpuMode, HeadlessGui, NetworkMode, Policy, TmpfsSize, WorkspacePrimary,
+};
 use crate::process::{
     reset_sigchld_default, restore_core_dump_soft_limit, wait_child_with_liveness,
 };
@@ -110,8 +113,7 @@ pub fn launch_bwrap(req: BwrapLaunchRequest<'_>) -> Result<i32> {
     if req.policy.network.mode == NetworkMode::Isolated {
         verify_root_entry(&compiled_netns_resolv_conf_path(), EntryKind::File)?;
     }
-    if req.policy.gpu.mode == GpuMode::Render && req.policy.gpu.headless_gui == HeadlessGui::Builtin
-    {
+    if needs_internal_session(req.policy) {
         verify_root_entry(Path::new(COMPILED_BIN_PATH), EntryKind::File)?;
     }
 
@@ -250,6 +252,17 @@ pub fn build_bwrap_plan(
     });
     push_lit(&mut args, "/etc/group");
 
+    if policy.audio.mode == AudioMode::Virtual {
+        push_lit(&mut args, "--perms");
+        push_lit(&mut args, "0644");
+        push_lit(&mut args, "--ro-bind-data");
+        args.push(BwrapArg::Memfd {
+            label: "agentwrap-asound-conf",
+            contents: synthesize_asound_conf().into_bytes(),
+        });
+        push_lit(&mut args, "/etc/asound.conf");
+    }
+
     match policy.network.mode {
         NetworkMode::None => {
             push_lit(&mut args, "--ro-bind");
@@ -366,15 +379,24 @@ fn realize_bwrap_plan(
     Ok((payload, pinned_fds))
 }
 
-/// Resolves the command argv passed after `bwrap --args <fd> --`, prefixing the built-in or
-/// custom headless-GUI wrapper when `gpu.mode == render` and `gpu.headless_gui != none`.
+/// Returns true when the built-in `--internal-session` supervisor will be invoked inside `bwrap`.
+fn needs_internal_session(policy: &Policy) -> bool {
+    let gui_builtin =
+        policy.gpu.mode == GpuMode::Render && policy.gpu.headless_gui == HeadlessGui::Builtin;
+    let audio_virtual = policy.audio.mode == AudioMode::Virtual;
+    gui_builtin || audio_virtual
+}
+
+/// Resolves the command argv passed after `bwrap --args <fd> --`, composing any built-in
+/// `--internal-session` supervisor (headless GUI and/or virtual audio) and optional custom
+/// `gpu.headless_gui` wrapper across all orthogonal GPU/GUI/audio combinations.
 pub fn resolve_bwrap_command(
     policy: &Policy,
     host_home: &Path,
     command: &str,
     command_args: &[String],
 ) -> Result<(String, Vec<String>)> {
-    let prefix = resolve_headless_gui_prefix(policy, host_home)?;
+    let prefix = resolve_session_prefix(policy, host_home)?;
     let Some((prog, rest)) = prefix.split_first() else {
         return Ok((command.to_string(), command_args.to_vec()));
     };
@@ -385,26 +407,35 @@ pub fn resolve_bwrap_command(
     Ok((prog.clone(), args))
 }
 
-fn resolve_headless_gui_prefix(policy: &Policy, host_home: &Path) -> Result<Vec<String>> {
-    if policy.gpu.mode != GpuMode::Render {
-        return Ok(Vec::new());
+fn resolve_session_prefix(policy: &Policy, host_home: &Path) -> Result<Vec<String>> {
+    let gui_builtin =
+        policy.gpu.mode == GpuMode::Render && policy.gpu.headless_gui == HeadlessGui::Builtin;
+    let audio_virtual = policy.audio.mode == AudioMode::Virtual;
+
+    let mut out = Vec::new();
+    if gui_builtin || audio_virtual {
+        out.push(COMPILED_BIN_PATH.to_string());
+        out.push("--internal-session".to_string());
+        if gui_builtin {
+            out.push("--gui".to_string());
+        }
+        if audio_virtual {
+            out.push("--audio".to_string());
+        }
+        out.push("--".to_string());
     }
-    match &policy.gpu.headless_gui {
-        HeadlessGui::None => Ok(Vec::new()),
-        HeadlessGui::Builtin => Ok(vec![
-            COMPILED_BIN_PATH.to_string(),
-            "--internal-headless-gui".to_string(),
-        ]),
-        HeadlessGui::Command(argv) => {
+
+    if policy.gpu.mode == GpuMode::Render {
+        if let HeadlessGui::Command(ref argv) = policy.gpu.headless_gui {
             let expanded = expand_tilde(&argv[0], host_home)?
                 .to_string_lossy()
                 .into_owned();
-            let mut out = Vec::with_capacity(argv.len());
             out.push(expanded);
             out.extend(argv[1..].iter().cloned());
-            Ok(out)
         }
     }
+
+    Ok(out)
 }
 
 /// Formats `--dry-run` output showing exact `bwrap` argv, `--args` payload, and cleared `envp`.
@@ -437,7 +468,7 @@ pub fn format_dry_run_plan(req: &DryRunFormatRequest<'_>) -> String {
     }
 
     let _ = write!(out, "{COMPILED_BWRAP_PATH} --args <MEMFD:agentwrap-bwrap-args> -- ");
-    let prefix = resolve_headless_gui_prefix(req.policy, req.host_home).unwrap_or_default();
+    let prefix = resolve_session_prefix(req.policy, req.host_home).unwrap_or_default();
     let mut parts: Vec<String> = prefix.iter().map(|t| shell_quote(t)).collect();
     match req.command {
         Some(cmd) => {
@@ -943,6 +974,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec!["/usr/bin".to_string()],
                 env_files: vec![],
@@ -1057,6 +1089,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: crate::policy::AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1166,9 +1199,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bwrap_command_wraps_gpu_render_with_builtin_none_or_custom_headless_gui() {
+    fn resolve_bwrap_command_handles_all_gpu_gui_and_audio_combinations() {
         use crate::policy::{
-            EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig, WorkspaceConfig,
+            AudioConfig, EnvironmentConfig, FilesystemConfig, GpuConfig, NetworkConfig,
+            WorkspaceConfig,
         };
 
         let mut policy = Policy {
@@ -1184,6 +1218,7 @@ mod tests {
                 mode: NetworkMode::None,
             },
             gpu: GpuConfig::default(),
+            audio: AudioConfig::default(),
             environment: EnvironmentConfig {
                 path: vec![],
                 env_files: vec![],
@@ -1195,27 +1230,65 @@ mod tests {
         let home = Path::new("/home/alice");
         let cmd_args = vec!["--acp".to_string(), "--stdio".to_string()];
 
-        // gpu.mode == none -> direct command (headless_gui stays inert).
+        // 1. gpu=none, audio=none -> direct command.
         let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
         assert_eq!(prog, "/usr/bin/agy");
         assert_eq!(args, cmd_args);
 
-        // gpu.mode == render + default headless_gui (builtin) -> wraps with COMPILED_BIN_PATH --internal-headless-gui.
+        // 2. gpu=none, audio=virtual -> internal session with --audio only.
+        policy.audio.mode = AudioMode::Virtual;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, COMPILED_BIN_PATH);
+        assert_eq!(
+            args,
+            vec!["--internal-session", "--audio", "--", "/usr/bin/agy", "--acp", "--stdio"]
+        );
+
+        // 3. gpu=render + builtin, audio=none -> internal session with --gui only.
+        policy.audio.mode = AudioMode::None;
         policy.gpu.mode = GpuMode::Render;
         let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
         assert_eq!(prog, COMPILED_BIN_PATH);
         assert_eq!(
             args,
-            vec!["--internal-headless-gui", "/usr/bin/agy", "--acp", "--stdio"]
+            vec!["--internal-session", "--gui", "--", "/usr/bin/agy", "--acp", "--stdio"]
         );
 
-        // headless_gui: none -> opt-out runs target directly.
+        // 4. gpu=render + builtin, audio=virtual -> single internal session with --gui --audio.
+        policy.audio.mode = AudioMode::Virtual;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, COMPILED_BIN_PATH);
+        assert_eq!(
+            args,
+            vec![
+                "--internal-session",
+                "--gui",
+                "--audio",
+                "--",
+                "/usr/bin/agy",
+                "--acp",
+                "--stdio"
+            ]
+        );
+
+        // 5. gpu=render + headless_gui=none, audio=none -> direct command.
+        policy.audio.mode = AudioMode::None;
         policy.gpu.headless_gui = HeadlessGui::None;
         let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
         assert_eq!(prog, "/usr/bin/agy");
         assert_eq!(args, cmd_args);
 
-        // Custom wrapper expands leading ~/ and prefixes target argv cleanly.
+        // 6. gpu=render + headless_gui=none, audio=virtual -> internal session with --audio only.
+        policy.audio.mode = AudioMode::Virtual;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, COMPILED_BIN_PATH);
+        assert_eq!(
+            args,
+            vec!["--internal-session", "--audio", "--", "/usr/bin/agy", "--acp", "--stdio"]
+        );
+
+        // 7. gpu=render + custom wrapper, audio=none -> custom wrapper directly.
+        policy.audio.mode = AudioMode::None;
         policy.gpu.headless_gui = HeadlessGui::Command(vec![
             "~/.local/bin/my-gui-init".to_string(),
             "--xwayland".to_string(),
@@ -1226,5 +1299,52 @@ mod tests {
             args,
             vec!["--xwayland", "/usr/bin/agy", "--acp", "--stdio"]
         );
+
+        // 8. gpu=render + custom wrapper, audio=virtual -> audio supervisor wraps custom GUI script.
+        policy.audio.mode = AudioMode::Virtual;
+        let (prog, args) = resolve_bwrap_command(&policy, home, "/usr/bin/agy", &cmd_args).unwrap();
+        assert_eq!(prog, COMPILED_BIN_PATH);
+        assert_eq!(
+            args,
+            vec![
+                "--internal-session",
+                "--audio",
+                "--",
+                "/home/alice/.local/bin/my-gui-init",
+                "--xwayland",
+                "/usr/bin/agy",
+                "--acp",
+                "--stdio"
+            ]
+        );
+
+        // Virtual audio also emits synthetic /etc/asound.conf memfd in bwrap plan.
+        let mount_plan = MountPlan {
+            synthetic_buckets: vec![PathBuf::from("/etc"), PathBuf::from("/home")],
+            mounts: vec![],
+            pinned_fds: BTreeMap::new(),
+            gpu_primary_env: BTreeMap::new(),
+            live_guards: None,
+        };
+        let bwrap_plan = build_bwrap_plan(&policy, &mount_plan, home, home);
+        let env_plan = DryRunEnvPlan {
+            entries: BTreeMap::new(),
+            env_files: vec![],
+            dropped_vars: vec![],
+        };
+        let rendered = format_dry_run_plan(&DryRunFormatRequest {
+            policy: &policy,
+            bwrap_plan: &bwrap_plan,
+            env_plan: &env_plan,
+            host_home: home,
+            command: Some("/bin/true"),
+            command_args: &[],
+            already_in_netns: false,
+            canon_cwd: home,
+            primary_workspace_omitted: true,
+        });
+        assert!(rendered.contains(
+            "--perms 0644 --ro-bind-data <MEMFD:agentwrap-asound-conf> /etc/asound.conf"
+        ));
     }
 }

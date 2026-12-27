@@ -42,6 +42,7 @@ agentwrap --list | --print-paths | --help | --version
 | `--gpu-device <selector>` | No | Override `gpu.device` (`all`, `integrated`, `discrete`, `intel`, `amd`, `nvidia`, `renderD<N>`, PCI BDF); implies `--gpu render` if `gpu.mode` is `none` |
 | `--gpu-primary <selector>` | No | Override `gpu.primary` (`auto` or device selector); implies `--gpu render` if `gpu.mode` is `none` |
 | `--headless-gui <builtin\|none\|path>` | No | Override `gpu.headless_gui` (`builtin` auto-starts Weston+Xwayland+D-Bus when `gpu.mode=render`, `none` disables wrapping, or `/abs`/`~/` custom wrapper path; non-`none` implies `--gpu render` if `gpu.mode` is `none`) |
+| `--audio <none\|virtual>` | No | Override `audio.mode` (`virtual` starts an isolated in-sandbox PipeWire/PulseAudio null sink + monitor and synthetic `/etc/asound.conf` with zero host audio exposure) |
 | `--ro` | No | Shorthand for `:workspace: read` |
 | `--cwd` | No | Shorthand for `workspace.primary: cwd` |
 
