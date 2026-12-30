@@ -66,6 +66,26 @@ if sys_kcmp is not None:
         ctypes.c_ulong(0),
     )
     assert rc == -1 and ctypes.get_errno() == errno.EPERM, f"kcmp(1<<32) errno={ctypes.get_errno()}"
+
+sys_setns = {"x86_64": 308, "aarch64": 268}.get(os.uname().machine)
+if sys_setns is not None:
+    libc.syscall.restype = ctypes.c_long
+    for allowed_nstype in (0x10000000, 0x40000000, 0x50000000):  # NEWUSER, NEWNET, NEWUSER|NEWNET
+        rc = libc.syscall(ctypes.c_long(sys_setns), ctypes.c_int(-1), ctypes.c_uint64(allowed_nstype))
+        assert rc == -1 and ctypes.get_errno() == errno.EBADF, (
+            f"setns(-1, 0x{allowed_nstype:x}) expected EBADF, got rc={rc} errno={ctypes.get_errno()}"
+        )
+    for blocked_nstype in (
+        0,  # wildcard
+        0x00020000,  # CLONE_NEWNS
+        0x20000000,  # CLONE_NEWPID
+        0x10020000,  # CLONE_NEWUSER | CLONE_NEWNS
+        (1 << 32) | 0x10000000,  # upper-32-bit bypass
+    ):
+        rc = libc.syscall(ctypes.c_long(sys_setns), ctypes.c_int(-1), ctypes.c_uint64(blocked_nstype))
+        assert rc == -1 and ctypes.get_errno() == errno.EPERM, (
+            f"setns(-1, 0x{blocked_nstype:x}) expected EPERM, got rc={rc} errno={ctypes.get_errno()}"
+        )
 """
 
 
@@ -106,7 +126,7 @@ def run(ctx: TestContext) -> None:
     res = run_aw(["--net", "isolated", "python3", "-c", _SECCOMP_PROBE], ws)
     if res.returncode == 0:
         ctx.rep.passed(
-            "NoNewPrivs=1, Seccomp=2, ptrace/io_uring/TIOCSTI/x32/kcmp(KCMP_VM) EPERM, kcmp(KCMP_FILE) allowed"
+            "NoNewPrivs=1, Seccomp=2, ptrace/io_uring/TIOCSTI/x32/kcmp/setns arg filters verified"
         )
     else:
         ctx.rep.failed("seccomp / privilege hardening probe failed", res.stderr)

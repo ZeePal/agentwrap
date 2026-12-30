@@ -5,8 +5,10 @@
 //! - Enforces native `AUDIT_ARCH` (blocking 32-bit compat / `int 0x80`) and rejects `x32` ABI
 //!   syscalls (`nr & 0x4000_0000 != 0`) on `x86_64`.
 //! - Argument-filters `ioctl` (blocking `TIOCSTI` and `TIOCLINUX`), `socket` (blocking
-//!   `AF_VSOCK`), and `kcmp` (allowing only `KCMP_FILE` with upper-32-bit zero check for Mesa DRM
-//!   FD deduplication).
+//!   `AF_VSOCK`), `kcmp` (allowing only `KCMP_FILE` with upper-32-bit zero check for Mesa DRM
+//!   FD deduplication), and `setns` (allowing only `CLONE_NEWUSER`, `CLONE_NEWNET`, or
+//!   `CLONE_NEWUSER | CLONE_NEWNET` with upper-32-bit zero check for nested namespace attachers
+//!   such as `bwrap --userns`, `nsenter`, and `slirp4netns`).
 //! - Permits nested userns/mount syscalls (`clone`, `clone3`, `unshare`, `mount`, `mount_setattr`,
 //!   `umount2`, `pivot_root`, `sethostname`) so inner harness sandboxes (`codex`, `claude`, `agy`)
 //!   function inside `agentwrap`'s outer mount/net/seccomp/`NoNewPrivs` boundary.
@@ -23,6 +25,9 @@ const TIOCSTI: u32 = 0x5412;
 const TIOCLINUX: u32 = 0x541C;
 const AF_VSOCK: u32 = 40;
 const KCMP_FILE: u32 = 0;
+const SETNS_CLONE_NEWUSER: u32 = libc::CLONE_NEWUSER as u32;
+const SETNS_CLONE_NEWNET: u32 = libc::CLONE_NEWNET as u32;
+const SETNS_CLONE_NEWUSER_NET: u32 = SETNS_CLONE_NEWUSER | SETNS_CLONE_NEWNET;
 
 // Linux 5.12+ mount_setattr syscall number (same on x86_64 and aarch64).
 const SYS_MOUNT_SETATTR: i64 = 442;
@@ -39,6 +44,7 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0_LO: u32 = 16;
 const OFF_ARG1_LO: u32 = 24;
+const OFF_ARG1_HI: u32 = 28;
 const OFF_ARG2_LO: u32 = 32;
 const OFF_ARG2_HI: u32 = 36;
 
@@ -94,7 +100,9 @@ pub fn build_seccomp_fd() -> Result<OwnedFd> {
 /// Compiles a compact, balanced range-BST classic BPF filter for the host architecture.
 ///
 /// Uses a default-deny (`Errno(EPERM)`) container baseline allowlist with argument
-/// filters for `ioctl` (blocking `TIOCSTI`/`TIOCLINUX`) and `socket` (blocking `AF_VSOCK`).
+/// filters for `ioctl` (blocking `TIOCSTI`/`TIOCLINUX`), `socket` (blocking `AF_VSOCK`),
+/// `kcmp` (allowing strictly `KCMP_FILE`), and `setns` (allowing strictly `CLONE_NEWUSER`,
+/// `CLONE_NEWNET`, or `CLONE_NEWUSER | CLONE_NEWNET`).
 /// Enforces native `AUDIT_ARCH` (rejecting 32-bit compat / `int 0x80`) and rejects x32 ABI
 /// syscalls on `x86_64`. Compressing contiguous syscall ranges into a binary search tree
 /// cuts the filter from ~1,500 linear instructions to ~95 (depth <= 7), accelerating Linux
@@ -123,7 +131,8 @@ pub fn compile_bpf_program() -> Result<Vec<SockFilter>> {
         }
 
         // 3. Argument-filtered syscalls: ioctl (deny TIOCSTI/TIOCLINUX), socket (deny AF_VSOCK),
-        //    and kcmp (allow strictly KCMP_FILE == 0 across all 64 bits of arg2).
+        //    kcmp (allow strictly KCMP_FILE == 0 across all 64 bits of arg2), and setns (allow
+        //    strictly CLONE_NEWUSER, CLONE_NEWNET, or both across all 64 bits of arg1).
         let ioctl_nr = u32::try_from(libc::SYS_ioctl)
             .map_err(|_| Error::runtime("invalid SYS_ioctl number"))?;
         insns.push(bpf_jump(BPF_JMP_JEQ_K, ioctl_nr, 0, 5));
@@ -148,6 +157,18 @@ pub fn compile_bpf_program() -> Result<Vec<SockFilter>> {
         insns.push(bpf_jump(BPF_JMP_JEQ_K, KCMP_FILE, 0, 3));
         insns.push(bpf_stmt(BPF_LD_W_ABS, OFF_ARG2_HI));
         insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 1));
+        insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+        insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_EPERM));
+
+        let setns_nr = u32::try_from(libc::SYS_setns)
+            .map_err(|_| Error::runtime("invalid SYS_setns number"))?;
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, setns_nr, 0, 8));
+        insns.push(bpf_stmt(BPF_LD_W_ABS, OFF_ARG1_HI));
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 5));
+        insns.push(bpf_stmt(BPF_LD_W_ABS, OFF_ARG1_LO));
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, SETNS_CLONE_NEWUSER, 2, 0));
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, SETNS_CLONE_NEWNET, 1, 0));
+        insns.push(bpf_jump(BPF_JMP_JEQ_K, SETNS_CLONE_NEWUSER_NET, 0, 1));
         insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
         insns.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_EPERM));
 
@@ -185,7 +206,11 @@ fn collect_sorted_allowed_syscalls() -> Result<Vec<u32>> {
 
     let mut out = Vec::with_capacity(nrs.len());
     for nr in nrs {
-        if nr == libc::SYS_ioctl || nr == libc::SYS_socket || nr == libc::SYS_kcmp {
+        if nr == libc::SYS_ioctl
+            || nr == libc::SYS_socket
+            || nr == libc::SYS_kcmp
+            || nr == libc::SYS_setns
+        {
             return Err(Error::runtime(
                 "argument-filtered syscall must not appear in unconditional allowlist",
             ));
@@ -668,10 +693,11 @@ mod tests {
         let ioctl_nr = libc::SYS_ioctl as u32;
         let socket_nr = libc::SYS_socket as u32;
         let kcmp_nr = libc::SYS_kcmp as u32;
+        let setns_nr = libc::SYS_setns as u32;
 
         // Exhaustively verify every syscall number 0..=512 on native architecture.
         for nr in 0u32..=512 {
-            if nr == ioctl_nr || nr == socket_nr || nr == kcmp_nr {
+            if nr == ioctl_nr || nr == socket_nr || nr == kcmp_nr || nr == setns_nr {
                 continue;
             }
             let got = eval_bpf(&program, NATIVE_AUDIT_ARCH, nr, [0; 6]);
@@ -687,7 +713,6 @@ mod tests {
         for blocked in [
             libc::SYS_ptrace as u32,
             libc::SYS_bpf as u32,
-            libc::SYS_setns as u32,
             libc::SYS_chroot as u32,
             libc::SYS_userfaultfd as u32,
             425, // io_uring_setup
@@ -700,7 +725,15 @@ mod tests {
 
         // Wrong architecture (i386) fails closed on every syscall.
         const AUDIT_ARCH_I386: u32 = 0x4000_0003;
-        for nr in [0, 1, libc::SYS_read as u32, ioctl_nr, socket_nr, kcmp_nr] {
+        for nr in [
+            0,
+            1,
+            libc::SYS_read as u32,
+            ioctl_nr,
+            socket_nr,
+            kcmp_nr,
+            setns_nr,
+        ] {
             assert_eq!(
                 eval_bpf(&program, AUDIT_ARCH_I386, nr, [0; 6]),
                 SECCOMP_RET_EPERM
@@ -709,7 +742,15 @@ mod tests {
 
         // x32 ABI fails closed on x86_64.
         #[cfg(target_arch = "x86_64")]
-        for nr in [0, libc::SYS_read as u32, libc::SYS_getpid as u32, ioctl_nr, socket_nr, kcmp_nr] {
+        for nr in [
+            0,
+            libc::SYS_read as u32,
+            libc::SYS_getpid as u32,
+            ioctl_nr,
+            socket_nr,
+            kcmp_nr,
+            setns_nr,
+        ] {
             assert_eq!(
                 eval_bpf(&program, NATIVE_AUDIT_ARCH, X32_SYSCALL_BIT | nr, [0; 6]),
                 SECCOMP_RET_EPERM
@@ -778,6 +819,44 @@ mod tests {
                 eval_bpf(&program, NATIVE_AUDIT_ARCH, kcmp_nr, [1, 1, bypass_arg2, 0, 0, 0]),
                 SECCOMP_RET_EPERM,
                 "kcmp upper-32-bit bypass 0x{bypass_arg2:x} must return EPERM"
+            );
+        }
+
+        // setns allows strictly CLONE_NEWUSER, CLONE_NEWNET, or CLONE_NEWUSER|CLONE_NEWNET across
+        // all 64 bits of arg1; blocks nstype==0, all other CLONE_NEW* types, mixed masks, and
+        // upper-32-bit bypass attempts.
+        for allowed_nstype in [
+            SETNS_CLONE_NEWUSER as u64,
+            SETNS_CLONE_NEWNET as u64,
+            SETNS_CLONE_NEWUSER_NET as u64,
+        ] {
+            assert_eq!(
+                eval_bpf(&program, NATIVE_AUDIT_ARCH, setns_nr, [3, allowed_nstype, 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "setns nstype 0x{allowed_nstype:x} must be allowed"
+            );
+        }
+        for blocked_nstype in [
+            0u64,
+            libc::CLONE_NEWNS as u64,
+            libc::CLONE_NEWPID as u64,
+            libc::CLONE_NEWIPC as u64,
+            libc::CLONE_NEWUTS as u64,
+            libc::CLONE_NEWCGROUP as u64,
+            0x0000_0080u64, // CLONE_NEWTIME
+            (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64,
+            (libc::CLONE_NEWNET | libc::CLONE_NEWPID) as u64,
+            (libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) as u64,
+            (1u64 << 32) | (SETNS_CLONE_NEWUSER as u64),
+            (1u64 << 32) | (SETNS_CLONE_NEWNET as u64),
+            (1u64 << 32) | (SETNS_CLONE_NEWUSER_NET as u64),
+            1u64 << 32,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                eval_bpf(&program, NATIVE_AUDIT_ARCH, setns_nr, [3, blocked_nstype, 0, 0, 0, 0]),
+                SECCOMP_RET_EPERM,
+                "setns nstype 0x{blocked_nstype:x} must return EPERM"
             );
         }
 
